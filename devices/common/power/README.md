@@ -58,17 +58,14 @@ symbol is kept instead of being dropped as unknown.
 - Verified on Changxing 60 hardware (2026-11-27): after flashing 0007,
   `sprd-camsys-pd` binds and DBG_6 reads `0x07000000` (camera off). A 59.5 s
   RTC suspend completed with IRQ 23, and `AP_DEEP_SLEEP_CNT` advanced 2 -> 3.
-- Verified limitation: `AP_DEEP_SLEEP_CNT` also advances on attempts that abort
-  during CPU hotplug, so it is not sufficient evidence by itself. Three
-  controlled attempts resumed after about 1.65 s. `wakeup_sources` showed
-  `sprd_vchg_wakelock` plus battery/FGU activity, and dmesg showed a duplicate
-  charger-absent notification (`charger online = 0`) from `sprd-ssphy`. The
-  donor `sprd_vchg_detect.c` holds that source for 1000 ms on every notification.
-  0008 removes that wake lock for duplicate offline notifications; the fix is
-  included in the next build but is not yet verified on Changxing 60 hardware.
-- Not verified on Changxing 60: whole-night battery life. The 60 s charge-counter
-  delta is too coarse for a current figure, and the 300 s attempt was cut short
-  by the charger wakeup, so neither is used as a battery result.
+- Verified on Changxing 60 hardware (2026-11-27): after flashing 0008, four
+  60 s RTC suspends completed in 59.39–60.32 s and one 300 s RTC suspend completed
+  in 299.73 s. All resumed on IRQ 23, `AP_DEEP_SLEEP_CNT` advanced once per
+  attempt, and `sprd_vchg_wakelock` stayed at zero. An earlier 300 s attempt was
+  resumed by a GPIO key event at 290.22 s; rerunning without a key press reached
+  the RTC deadline.
+- Not verified on Changxing 60: whole-night battery life. Short controlled
+  suspends establish sleep correctness, not an overnight battery-life result.
 
 These patches do not initiate suspend, change hotspot policy, disable IPv6,
 change polling intervals, or keep eMMC awake. They only affect the corresponding

@@ -17,14 +17,17 @@
   `0x07000000`（相机关闭）；一次 59.5 s RTC 挂起完整走完（IRQ 23），
   `AP_DEEP_SLEEP_CNT` 2→3。另有三次试验在关闭 secondary CPU 后立即恢复，
   实际只挂起约 1.65 s，不能算完整深睡。
-- 已核实第二个阻断：上述提前恢复时，`wakeup_sources` 记录到
-  `sprd_vchg_wakelock` 与电池/FGU 活动；dmesg 记录 `sprd-ssphy` 的
-  `vbus off` / `usb_charger_absent`，随后 `sprd_vchg` 仍报告
-  `charger online = 0`。供体 `sprd_vchg_detect.c` 对每次通知无条件持有
-  1000 ms 唤醒锁，重复的“充电器不在线”通知会打断挂起。0008 已针对这一
-  路径修复，但尚未在畅行60 真机上验证。
-- 未核实：整夜耗电收益。60 s 的 `charge_counter` 差值粒度过粗，300 s 试验
-  又被上述充电唤醒提前打断，两者都不作为电量结论。
+- 已核实（畅行60 真机，2026-11-27）：刷入 0008 后，4 次 60 s RTC 挂起分别
+  在 59.39–60.32 s 完成，1 次 300 s RTC 挂起在 299.73 s 完成；均由 IRQ 23
+  唤醒，每次 `AP_DEEP_SLEEP_CNT` 增加 1，`sprd_vchg_wakelock` 始终为 0。
+  此前一次 300 s 试验在 290.22 s 被 GPIO 按键事件唤醒，未按满时长计入；
+  不按按键重跑后达到 RTC 截止时间。
+- 已核实第二个阻断及修复：修复前三次受控挂起在关闭 secondary CPU 后约
+  1.65 s 恢复，`wakeup_sources` 记录到 `sprd_vchg_wakelock`，dmesg 记录
+  `sprd-ssphy` 的 `vbus off` / `usb_charger_absent`。供体驱动对每次通知
+  无条件持有 1000 ms 唤醒锁；0008 只在充电在线状态真实变化时持有该锁。
+- 未核实：整夜耗电收益。受控挂起证明睡眠路径正确，但不能替代整夜电池
+  采样；60 s 的 `charge_counter` 差值粒度过粗，不作为电流结论。
 - 不做：不改射频/热点策略、不改轮询、不主动发起挂起、不动 eMMC。
 
 ## 为什么需要这组补丁
