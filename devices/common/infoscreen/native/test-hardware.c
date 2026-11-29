@@ -9,6 +9,7 @@ typedef struct {
 static GPtrArray *names, *writes;
 static long values[256][2];
 static const char *reject;
+static int vbc_start_gate;
 static int opened, prepared, started, closed;
 static int info_alloc(Info **p) {
     *p = g_malloc0(260);
@@ -84,6 +85,8 @@ static int val_write(Ctl *p, Value *v) {
         reject = NULL;
         return -5;
     }
+    if (vbc_start_gate && started < vbc_start_gate && g_str_has_prefix(name, "VBC "))
+        return 0;
     memcpy(values[f->id], f->values, sizeof(f->values));
     g_ptr_array_add(writes, g_strdup(name));
     return 0;
@@ -193,7 +196,8 @@ static void fixture(VoiceHardware *h) {
         if (json_object_is_type(g, json_type_object)) {
             json_object_object_foreach(g, n, v) {
                 (void)v;
-                js(g, n, "1");
+                if (strcmp(n, "VBC ADC2 DG Set"))
+                    js(g, n, "1");
             }
         }
     }
@@ -322,10 +326,14 @@ int main(void) {
     h->band = 0; h->speaker = false;
     AudioRequest request = {
         .live = true, .card = 0, .route = "receiver", .volume = 15, .rate = 8000};
+    vbc_start_gate = started + 2;
     Json *state = audio_apply(h, &request, &error);
     if (error)
         g_printerr("%s\n", error->message);
     assert(!error && jbool(state, "active", false));
+    char *capture_gain = get(h, "VBC ADC2 DG Set", &error);
+    assert(capture_gain && !strcmp(capture_gain, "24,24"));
+    g_free(capture_gain);
     json_object_put(state);
     request.muted = true;
     request.route = "speaker";

@@ -529,7 +529,7 @@ static bool start_audio(VoiceHardware *h, GError **error) {
               pcm_open(h, 0, error) && pcm_open(h, 1, error);
     for (int i = 0; ok && i < 2; i++)
         ok = check(h, h->a.pcm_start(h->pcm[i]), "Start PCM", error);
-    ok = ok && profiles(h, error) && volume(h, true, error);
+    ok = ok && route_group(h, "ROUTES", NULL, error) && profiles(h, error) && volume(h, true, error);
     if (!ok) {
         GError *restore_error = NULL;
         stop_audio(h, &restore_error);
