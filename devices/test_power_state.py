@@ -12,6 +12,7 @@ import runpy
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 NS = runpy.run_path(str(HERE.parent / 'openwrt/overlay/usr/libexec/e5-power-state'))
@@ -31,6 +32,10 @@ class FakeOps:
         self.upgrade = False
         self.radio_error = None
         self.suspend_error = None
+        self.usb_cable = False
+        self.charger = False
+        self.usb_off_error = None
+        self.usb_on_error = None
         self.calls = []
 
     def radio_policy(self):
@@ -56,6 +61,9 @@ class FakeOps:
     def usb_peer(self):
         return self.usb
 
+    def usb_cable_data(self):
+        return self.usb_cable
+
     def brightness(self):
         return self.bright
 
@@ -68,9 +76,16 @@ class FakeOps:
     def wakelocks(self):
         return list(self.locks)
 
-    def usb_runtime_pm(self):
-        self.calls.append(('usb_pm',))
-        return None
+    def charger_present(self):
+        return self.charger
+
+    def usb_power_off(self):
+        self.calls.append(('usb_off',))
+        return self.usb_off_error
+
+    def usb_power_on(self):
+        self.calls.append(('usb_on',))
+        return self.usb_on_error
 
     def suspend(self, test):
         self.calls.append(('suspend', test))
@@ -129,9 +144,6 @@ class PowerTest(unittest.TestCase):
         self.assertEqual([c for c in self.ops.calls
                           if c[0] in ('radio', 'service', 'wifi', 'suspend')], [])
 
-    def test_usb_runtime_pm_applied_at_boot(self):
-        self.assertIn(('usb_pm',), self.ops.calls)
-
     def test_idle_after_timeout(self):
         self.reach_idle()
         self.assertIn(('radio', 0, False), self.ops.calls)
@@ -155,6 +167,31 @@ class PowerTest(unittest.TestCase):
         self.advance(60)  # hold-awake keeps it ONLINE past idle_min
         self.assertEqual(self.machine.state, 'ONLINE')
 
+    def test_idle_keeps_cellular_and_bt_when_configured(self):
+        self.write_config(idle_min=1, keep_radio=True, keep_bt=True)
+        self.reach_idle()
+        self.assertFalse([c for c in self.ops.calls if c[0] == 'radio'])
+        self.assertNotIn(('service', 't551m-sim-status', False), self.ops.calls)
+        self.assertNotIn(('service', 'e5-bt', False), self.ops.calls)
+        self.assertFalse(self.marker.exists())
+        self.advance(5)  # radios read back on; that must not self-wake
+        self.assertEqual(self.machine.state, 'IDLE')
+
+    def test_idle_keeps_bluetooth_only(self):
+        self.write_config(idle_min=1, keep_bt=True)
+        self.reach_idle()
+        self.assertIn(('radio', 0, False), self.ops.calls)
+        self.assertIn(('service', 't551m-sim-status', False), self.ops.calls)
+        self.assertNotIn(('service', 'e5-bt', False), self.ops.calls)
+
+    def test_enabling_keep_radio_in_idle_wakes(self):
+        self.reach_idle()
+        self.write_config(idle_min=1, keep_radio=True)
+        self.advance(5)
+        self.assertEqual(self.machine.state, 'ONLINE')
+        self.assertIn(('radio', 0, True), self.ops.calls)
+        self.assertFalse(self.marker.exists())
+
     def test_wake_does_not_touch_wifi(self):
         self.reach_idle()
         self.ops.client_count = 2
@@ -174,6 +211,56 @@ class PowerTest(unittest.TestCase):
         self.assertIn(('wan',), self.ops.calls)
         self.assertEqual(self.machine.state, 'ONLINE')
         self.assertFalse(self.marker.exists())
+
+    def test_deep_unbinds_usb_around_suspend(self):
+        self.write_config(idle_min=1, deep_min=1, deep_usb_off=True)
+        self.reach_idle()
+        self.advance(60)
+        self.advance(60)
+        names = [call[0] for call in self.ops.calls]
+        self.assertLess(names.index('usb_off'), names.index('suspend'))
+        self.assertLess(names.index('suspend'), names.index('usb_on'))
+        self.assertLess(names.index('usb_on'), self.ops.calls.index(('wifi', True)))
+
+    def test_deep_keeps_usb_for_data_cable(self):
+        self.write_config(idle_min=1, deep_min=1, deep_usb_off=True)
+        self.reach_idle()
+        self.ops.usb_cable = True
+        self.advance(60)
+        self.advance(60)
+        self.assertIn(('suspend', False), self.ops.calls)
+        self.assertNotIn(('usb_off',), self.ops.calls)
+        self.assertNotIn(('usb_on',), self.ops.calls)
+
+    def test_deep_survives_usb_off_failure(self):
+        self.write_config(idle_min=1, deep_min=1, deep_usb_off=True)
+        self.reach_idle()
+        self.ops.usb_off_error = 'unbind failed'
+        self.advance(60)
+        self.advance(60)
+        self.assertIn(('suspend', False), self.ops.calls)
+        self.assertIn(('usb_on',), self.ops.calls)
+        self.assertEqual(self.machine.state, 'ONLINE')
+
+    def test_deep_keeps_usb_when_disabled(self):
+        self.write_config(idle_min=1, deep_min=1, deep_usb_off=False)
+        self.reach_idle()
+        self.advance(60)
+        self.advance(60)
+        self.assertIn(('suspend', False), self.ops.calls)
+        self.assertNotIn(('usb_off',), self.ops.calls)
+
+    def test_deep_blocked_while_charging(self):
+        self.write_config(idle_min=1, deep_min=1)
+        self.reach_idle()
+        self.ops.charger = True
+        self.advance(60)
+        self.advance(60)
+        self.assertEqual(self.machine.state, 'IDLE')
+        self.assertEqual(self.machine.deep_blocked, 'charger connected')
+        self.assertNotIn(('wifi', False), self.ops.calls)
+        self.assertNotIn(('suspend', False), self.ops.calls)
+        self.assertEqual(self.published()['deep_in'], 300)
 
     def test_deep_test_flag_passed_to_suspend(self):
         self.write_config(idle_min=1, deep_min=1, deep_test=True)
@@ -475,42 +562,134 @@ class WakelockReadTest(unittest.TestCase):
         self.assertIn('unknown', self.ops.wakelocks())
 
 
-class UsbRuntimePmTest(unittest.TestCase):
-    """Ops.usb_runtime_pm against a fake UDC tree; glue must stay untouched."""
+class UsbPowerTest(unittest.TestCase):
+    """Ops.usb_power_off/on against a fake platform driver tree."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
+        self.drivers = self.root / 'sys/bus/platform/drivers'
+        self.devices = self.root / 'sys/bus/platform/devices'
+        for driver in ('dwc3', 'dwc3-of-simple'):
+            directory = self.drivers / driver
+            directory.mkdir(parents=True)
+            (directory / 'bind').write_text('')
+            (directory / 'unbind').write_text('')
         self.udc = self.root / 'sys/class/udc/25100000.dwc3'
-        (self.udc / 'power').mkdir(parents=True)
-        (self.udc / 'power/control').write_text('on\n')
-        self.glue = self.root / 'sys/devices/platform/soc/soc:ipa-apb/25100000.usb3/power'
-        self.glue.mkdir(parents=True)
-        (self.glue / 'control').write_text('auto\n')
-        self.marker = self.root / 'etc/e5/usb-autosuspend'
-        self.marker.parent.mkdir(parents=True)
+        self.udc.mkdir(parents=True)
+        (self.udc / 'state').write_text('not attached\n')
+        self.gadget = self.root / 'sys/kernel/config/usb_gadget/linux'
+        self.gadget.mkdir(parents=True)
+        (self.gadget / 'UDC').write_text('25100000.dwc3\n')
+        supply = self.root / 'sys/class/power_supply/battery'
+        supply.mkdir(parents=True)
+        (supply / 'usb_type').write_text('[Unknown] SDP DCP CDP C\n')
         self.ops = Ops(self.root)
 
-    def test_applies_auto_to_the_udc_only(self):
-        self.marker.write_text('dwc3\n')
-        self.assertIsNone(self.ops.usb_runtime_pm())
-        self.assertEqual((self.udc / 'power/control').read_text(), 'auto\n')
-        self.assertEqual((self.glue / 'control').read_text(), 'auto\n')
+    def link(self, device, driver):
+        path = self.devices / device
+        path.mkdir(parents=True, exist_ok=True)
+        (path / 'driver').symlink_to(self.drivers / driver)
 
-    def test_other_board_marker_is_ignored(self):
-        self.marker.write_text('e5\n')
-        self.assertIsNone(self.ops.usb_runtime_pm())
-        self.assertEqual((self.udc / 'power/control').read_text(), 'on\n')
+    def record(self, call):
+        writes = []
+        real = Path.write_text
 
-    def test_missing_udc_is_not_an_error(self):
-        self.marker.write_text('dwc3\n')
-        (self.udc / 'power/control').unlink()
-        self.assertIsNone(self.ops.usb_runtime_pm())
+        def recording(path, data, *args, **kwargs):
+            writes.append((str(path), data))
+            return real(path, data, *args, **kwargs)
 
-    def test_unreadable_marker_is_not_an_error(self):
-        self.assertIsNone(self.ops.usb_runtime_pm())
-        self.assertEqual((self.udc / 'power/control').read_text(), 'on\n')
+        with mock.patch.object(Path, 'write_text', recording):
+            self.result = call()
+        return writes
+
+    def test_off_unbinds_core_then_glue(self):
+        self.link('25100000.dwc3', 'dwc3')
+        self.link('25100000.usb3', 'dwc3-of-simple')
+        writes = self.record(self.ops.usb_power_off)
+        self.assertIsNone(self.result)
+        self.assertEqual([(Path(path).relative_to(self.root).as_posix(), data)
+                          for path, data in writes],
+                         [('sys/bus/platform/drivers/dwc3/unbind', '25100000.dwc3\n'),
+                          ('sys/bus/platform/drivers/dwc3-of-simple/unbind', '25100000.usb3\n')])
+
+    def test_off_keeps_gadget_for_data_host(self):
+        (self.udc / 'state').write_text('configured\n')
+        writes = self.record(self.ops.usb_power_off)
+        self.assertIsNone(self.result)
+        self.assertEqual(writes, [])
+
+    def test_off_keeps_gadget_for_data_cable(self):
+        (self.root / 'sys/class/power_supply/battery/usb_type').write_text('[SDP] SDP DCP\n')
+        writes = self.record(self.ops.usb_power_off)
+        self.assertIsNone(self.result)
+        self.assertEqual(writes, [])
+
+    def test_on_binds_core_and_clears_stale_udc_name(self):
+        self.link('25100000.usb3', 'dwc3-of-simple')
+        (self.devices / '25100000.dwc3').mkdir(parents=True)
+        (self.root / 'sys/class/power_supply/battery/usb_type').write_text('[SDP] SDP DCP\n')
+        (self.root / 'sys/class/net/usb0').mkdir(parents=True)
+        (self.root / 'sys/class/net/usb0/carrier').write_text('1\n')
+        writes = self.record(self.ops.usb_power_on)
+        self.assertIsNone(self.result)
+        self.assertEqual([(Path(path).relative_to(self.root).as_posix(), data)
+                          for path, data in writes],
+                         [('sys/bus/platform/drivers/dwc3/bind', '25100000.dwc3\n'),
+                          ('sys/kernel/config/usb_gadget/linux/UDC', '\n'),
+                          ('sys/kernel/config/usb_gadget/linux/UDC', '25100000.dwc3\n')])
+
+    def test_on_rejoins_usb0_to_lan(self):
+        self.link('25100000.usb3', 'dwc3-of-simple')
+        self.link('25100000.dwc3', 'dwc3')
+        (self.root / 'sys/class/net/usb0').mkdir(parents=True)
+        script = self.root / 'etc/hotplug.d/iface/10-e5-usb0'
+        script.parent.mkdir(parents=True)
+        marker = self.root / 'joined'
+        script.write_text('echo "$INTERFACE $ACTION" > %s\n' % marker)
+        self.record(self.ops.usb_power_on)
+        self.assertIsNone(self.result)
+        self.assertEqual(marker.read_text().strip(), 'lan ifupdate')
+
+    def test_cable_data_types(self):
+        path = self.root / 'sys/class/power_supply/battery/usb_type'
+        for text, expected in (('[SDP] SDP DCP\n', True), ('[CDP] SDP CDP\n', True),
+                               ('[DCP] SDP DCP\n', False), ('[Unknown] SDP\n', False)):
+            path.write_text(text)
+            self.assertEqual(self.ops.usb_cable_data(), expected)
+        path.unlink()
+        self.assertTrue(self.ops.usb_cable_data())
+
+
+class ChargerPresentTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.supply = self.root / 'sys/class/power_supply'
+        (self.supply / 'battery').mkdir(parents=True)
+        self.ops = Ops(self.root)
+
+    def test_usb_online(self):
+        (self.supply / 'usb').mkdir()
+        online = self.supply / 'usb/online'
+        online.write_text('0\n')
+        self.assertFalse(self.ops.charger_present())
+        online.write_text('1\n')
+        self.assertTrue(self.ops.charger_present())
+
+    def test_battery_status_without_online_files(self):
+        status = self.supply / 'battery/status'
+        status.write_text('Discharging\n')
+        self.assertFalse(self.ops.charger_present())
+        status.write_text('Charging\n')
+        self.assertTrue(self.ops.charger_present())
+        status.write_text('Full\n')
+        self.assertTrue(self.ops.charger_present())
+
+    def test_missing_state_is_not_charging(self):
+        self.assertFalse(self.ops.charger_present())
 
 
 class ClientsFilterTest(unittest.TestCase):
@@ -538,6 +717,34 @@ class ClientsFilterTest(unittest.TestCase):
             return subprocess.CompletedProcess(args, 0, payload, '')
         ops.run = fake_run
         self.assertEqual(ops.clients(), 0)
+
+
+class BoardDefaultsTest(unittest.TestCase):
+    def test_new_flags_inherit_board_defaults(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        (root / 'etc').mkdir()
+        (root / 'usr/share/e5-power').mkdir(parents=True)
+        (root / 'run').mkdir()
+        defaults = root / 'usr/share/e5-power/defaults.json'
+        defaults.write_text(json.dumps({
+            'idle_min': 30, 'deep_min': 0, 'hold_awake_min': 5, 'inhibit': False,
+            'wake_on_client': True, 'keep_radio': True, 'keep_bt': True, 'deep_usb_off': True}))
+        config = root / 'etc/e5-power.json'
+        config.write_text(json.dumps({'idle_min': 30}))
+        machine = Machine(FakeOps(), config, root / 'run/e5-power.json', root / 'marker.json',
+                          clock=lambda: 1000.0, defaults_path=defaults)
+        self.assertTrue(machine.config['keep_radio'])
+        self.assertTrue(machine.config['keep_bt'])
+        self.assertTrue(machine.config['deep_usb_off'])
+        pc = runpy.run_path(str(HERE.parent / 'openwrt/luci-app-t551m/root/usr/libexec/unisoc-modem/power-control'))
+        ctrl = pc['Control'](root)
+        self.assertTrue(ctrl.config()['deep_usb_off'])
+        result = ctrl.apply({'keep_radio': False, 'keep_bt': False, 'deep_usb_off': False}, True)
+        self.assertFalse(result['config']['keep_radio'])
+        self.assertFalse(result['config']['keep_bt'])
+        self.assertFalse(result['config']['deep_usb_off'])
 
 
 class WakeOnClientTest(unittest.TestCase):

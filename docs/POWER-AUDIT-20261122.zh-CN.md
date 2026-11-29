@@ -91,6 +91,11 @@ PREEMPT_NONE；HZ=250；NO_HZ_IDLE。对这些参数做“省电优化”的收�
 Wi-Fi/LuCI/SSH；若串口控制台异常，删除标记或把节点写回 `on` 即可对照。
 估算收益 3–10 mA，未做整机 A/B，不作为发布承诺。
 
+> 2026-11-29 更新：该机制实测无效——写入的是 UDC 类设备
+> （`runtime_status=unsupported`），真正的 dwc3 平台设备仍被
+> `pm_runtime_forbid` 固定，标记不产生省电效果。已从 stage 默认与守护进程
+> 删除；本节保留作为历史证据。
+
 ### 2. VBC/AGDSP：开机音频后一直在线（仅记录）
 
 | 项 | 值 |

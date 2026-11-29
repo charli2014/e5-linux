@@ -14,7 +14,8 @@ const STATE_TEXT = {
 };
 const BLOCK_TEXT = {
 	'audio playing': () => L('正在播放音频', 'Audio is playing'),
-	'SIPA wakelock still held': () => L('基带仍持有唤醒锁', 'Modem holds a wakelock')
+	'SIPA wakelock still held': () => L('基带仍持有唤醒锁', 'Modem holds a wakelock'),
+	'charger connected': () => L('充电中，深睡暂停', 'Charging; deep sleep paused')
 };
 
 function el(tag, cls, text) {
@@ -117,8 +118,20 @@ function render(s) {
 	inputs.wake_on_client = wakeOnClient;
 	wakeCheck.append(wakeOnClient, el('span', null, L('仅连接设备时开启基带（亮屏保持浅待机，连 Wi-Fi 或 USB 才联网）', 'Only restore cellular on client connect (stay idle until Wi-Fi or USB)')));
 	form.append(wakeCheck);
-	form.append(el('p', 'note', L('浅待机与深睡期间不接收短信和来电。计时参数保存后即时生效。',
-		'SMS and calls are not received while idle or asleep. Timer changes apply immediately.')));
+	for (const [key, zh, en] of [
+		['keep_radio', '浅待机保留蜂窝（可收短信来电，耗电更高）', 'Keep cellular in idle (SMS and calls arrive)'],
+		['keep_bt', '浅待机保留蓝牙（耳机保持连接）', 'Keep Bluetooth in idle (headsets stay connected)'],
+		['deep_usb_off', '深睡解绑 USB3 省电（约 10 mA，唤醒恢复）', 'Unbind USB3 in deep sleep (about 10 mA)']
+	]) {
+		const row = el('label', 'check');
+		const box = el('input');
+		box.type = 'checkbox'; box.checked = !!cfg[key];
+		inputs[key] = box;
+		row.append(box, el('span', null, L(zh, en)));
+		form.append(row);
+	}
+	form.append(el('p', 'note', L('浅待机默认关闭蜂窝与蓝牙，此时不接收短信和来电。计时参数保存后即时生效。',
+		'Idle turns cellular and Bluetooth off by default; SMS and calls are not received. Timer changes apply immediately.')));
 	const actions = el('div', 'actions');
 	const apply = el('button', 'primary', L('应用设置', 'Apply'));
 	const reset = el('button', null, L('恢复默认', 'Defaults'));
@@ -150,6 +163,9 @@ async function change(reset) {
 			}
 			body.inhibit = inputs.inhibit.checked;
 			body.wake_on_client = inputs.wake_on_client.checked;
+			body.keep_radio = inputs.keep_radio.checked;
+			body.keep_bt = inputs.keep_bt.checked;
+			body.deep_usb_off = inputs.deep_usb_off.checked;
 			result = await e5.api('/apply', { method: 'POST', body });
 		}
 		if (!result.ok) throw new Error(result.error || 'Failed');

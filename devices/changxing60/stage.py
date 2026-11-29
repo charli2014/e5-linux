@@ -73,16 +73,15 @@ def stage_power(root):
     root = Path(root)
     # deep_min ships 0 (deep sleep disabled) until a controlled suspend test
     # passes on this board; IDLE alone already removes the modem/BT load.
-    defaults = {'idle_min': 30, 'deep_min': 0, 'hold_awake_min': 5, 'inhibit': False, 'wake_on_client': True}
+    defaults = {'idle_min': 30, 'deep_min': 0, 'hold_awake_min': 5, 'inhibit': False,
+                'wake_on_client': True, 'keep_radio': False, 'keep_bt': False,
+                'deep_usb_off': True}
     share = root / 'usr/share/e5-power/defaults.json'
     share.parent.mkdir(parents=True, exist_ok=True)
     share.write_text(json.dumps(defaults, separators=(',', ':')) + '\n')
     config = root / 'etc/e5-power.json'
     if not config.exists():
         config.write_text(json.dumps(defaults, separators=(',', ':')) + '\n')
-    # Measured on this board: dwc3 stays active (0 ms suspended) while the
-    # gadget is 'not attached'. Other boards keep the daemon's default.
-    (root / 'etc/e5/usb-autosuspend').write_text('dwc3\n')
 
 
 def stage(root):

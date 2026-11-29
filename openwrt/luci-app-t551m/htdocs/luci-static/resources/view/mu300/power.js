@@ -9,7 +9,7 @@ const applyPower = rpc.declare({object:'e5-power',method:'apply',params:['change
 const resetPower = rpc.declare({object:'e5-power',method:'reset',expect:{}});
 const text = (zh,en) => M.translate(zh);
 const STATE_TEXT = {ONLINE:['在线','Online'],IDLE:['浅待机 · 热点保持','Idle · hotspot kept'],DEEP:['深睡','Deep sleep']};
-const BLOCK_TEXT = {'audio playing':['正在播放音频','Audio is playing'],'SIPA wakelock still held':['基带仍持有唤醒锁','Modem still holds a wakelock']};
+const BLOCK_TEXT = {'audio playing':['正在播放音频','Audio is playing'],'SIPA wakelock still held':['基带仍持有唤醒锁','Modem still holds a wakelock'],'charger connected':['充电中，深睡暂停（充电器每 3 秒唤醒）','Charging; deep sleep paused (charger wakes every 3 s)']};
 
 function node(tag, cls, value) {
     const el = document.createElement(tag);
@@ -147,7 +147,19 @@ return view.extend({
         this.wakeOnClient = node('input'); this.wakeOnClient.type = 'checkbox'; this.wakeOnClient.checked = !!cfg.wake_on_client;
         wakeCheck.append(this.wakeOnClient,node('span',null,text('仅连接设备时开启基带（深睡唤醒/亮屏保持浅待机，有 Wi-Fi 或 USB 连接才恢复联网）','Only restore cellular when a client connects (keep idle on wake/bright screen until Wi-Fi or USB connects)')));
         form.append(wakeCheck);
-        form.append(node('p','power-note',text('浅待机与深睡期间不接收短信和来电。计时参数保存后即时生效，无需重启。','SMS and calls are not received during idle or deep sleep. Timer changes apply immediately without a restart.')));
+        const radioCheck = node('label','power-check');
+        this.keepRadio = node('input'); this.keepRadio.type = 'checkbox'; this.keepRadio.checked = !!cfg.keep_radio;
+        radioCheck.append(this.keepRadio,node('span',null,text('浅待机保留蜂窝（可收短信和来电，耗电更高）','Keep cellular in idle (SMS and calls still arrive)')));
+        form.append(radioCheck);
+        const btCheck = node('label','power-check');
+        this.keepBt = node('input'); this.keepBt.type = 'checkbox'; this.keepBt.checked = !!cfg.keep_bt;
+        btCheck.append(this.keepBt,node('span',null,text('浅待机保留蓝牙（耳机和手表保持连接）','Keep Bluetooth in idle (headsets and watches stay connected)')));
+        form.append(btCheck);
+        const usbCheck = node('label','power-check');
+        this.deepUsb = node('input'); this.deepUsb.type = 'checkbox'; this.deepUsb.checked = !!cfg.deep_usb_off;
+        usbCheck.append(this.deepUsb,node('span',null,text('深睡时解绑 USB3 省电（约 10 mA，唤醒自动恢复）','Unbind USB3 during deep sleep (about 10 mA, restored on wake)')));
+        form.append(usbCheck);
+        form.append(node('p','power-note',text('浅待机默认关闭蜂窝与蓝牙，此时不接收短信和来电；需要时可在上方保留。自动息屏时间在「服务 → 信息屏」设置，屏幕不灭不会进入待机。计时参数保存后即时生效，无需重启。','Idle turns cellular and Bluetooth off by default, so SMS and calls are not received; keep them above if needed. Auto screen-off lives under Services → Info screen; a lit screen never enters standby. Timer changes apply immediately without a restart.')));
         const actions = node('div','power-actions');
         const apply = node('button','mud-btn on',text('应用设置','Apply settings'));
         const reset = node('button','mud-btn',text('恢复默认','Restore defaults'));
@@ -176,6 +188,9 @@ return view.extend({
                 });
                 changes.inhibit = this.inhibit.checked;
                 changes.wake_on_client = this.wakeOnClient.checked;
+                changes.keep_radio = this.keepRadio.checked;
+                changes.keep_bt = this.keepBt.checked;
+                changes.deep_usb_off = this.deepUsb.checked;
                 result = await applyPower(changes,true);
             }
             if (!result.ok) throw new Error(result.error || 'Failed');

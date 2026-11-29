@@ -362,3 +362,36 @@ active_time 1,257,855 ms、suspended 0；父 glue `25100000.usb3` 已是
 `power/control` 写回 `on` 即可复现对照；Wi-Fi/LuCI/SSH 仍是管理通道。
 估算收益 3–10 mA，未做整机 A/B。审计数据与禁区见
 [省电审计](POWER-AUDIT-20261122.zh-CN.md)。
+
+## 2026-11-29 省电选项按需化：保留蜂窝/蓝牙、充电暂停深睡、删除无效 USB 自动挂起
+
+背景：审查“哪些省电措施应按需开启、哪些改过功能却没有开关”后，用户确认把
+下列项目做成运行期开关，随下一次编译生效。
+
+新增开关（运行期即时生效，LuCI `admin/modem/power` 与屏幕省电页共用）：
+
+- `keep_radio`（浅待机保留蜂窝）：IDLE 不再关双卡射频、不停
+  `t551m-sim-status`、不写射频恢复标记；短信和来电保持可达。畅行60 默认 **关**。
+- `keep_bt`（浅待机保留蓝牙）：IDLE 不停 `e5-bt`，耳机/手表保持连接。默认 **关**。
+- `deep_usb_off`（深睡解绑 USB3）：DEEP 前后解绑/回绑 USB3，仍需无数据线且
+  UDC 未 configured；实测约 10 mA。畅行60 默认 **开**（11-22 起的行为改为可选）。
+
+策略细节：
+
+- 在 IDLE 中修改 `keep_radio`/`keep_bt` 会先唤醒一次恢复服务，再按新策略重新
+  计时；`keep_radio=true` 时“射频读回为开”不再被当成外部改动而自唤醒。
+- 插着充电器时不进入 DEEP：`usb/online`、`ac/online` 为 1 或电池状态为
+  Charging/Full 即暂缓，状态写 `deep_blocked=charger connected`，5 分钟后重试。
+  原因：charger-manager 在挂起回调里设 3000 ms 唤醒定时器，插线深睡最长约 3 秒，
+  只会反复挂起/唤醒。
+- 删除 `/etc/e5/usb-autosuspend` 与 `Ops.usb_runtime_pm()`：实测写入的是
+  `runtime_status=unsupported` 的 UDC 类设备，dwc3 仍被 `pm_runtime_forbid`
+  固定，无省电效果。镜像不再生成该标记；已刷设备上的旧文件不再被读取。
+
+验证状态：
+
+- `devices/test_power_state.py` 全通过（WSL python3；含保留蜂窝/蓝牙、充电门、
+  `deep_usb_off` 关闭、板级默认继承、充电检测）。`test_staging.py`、
+  `test_screen_defaults.py`、`test_suspend_patches.py` 通过。
+- **未部署真机**：三个开关的界面点验、充电门在真机上的暂缓/恢复、以及解绑
+  USB3 的耗电收益均未复测。充电门只解决“插线反复挂起”，不作为耗电结论。

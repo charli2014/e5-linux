@@ -11,6 +11,9 @@ key, USB or the charger wake it. Policy lives in /etc/e5-power.json:
   hold_awake_min minutes to stay awake after any wake before re-arming
   inhibit        manual keep-awake
   wake_on_client keep cellular off after wake/bright screen until Wi-Fi/USB connects
+  keep_radio     keep cellular (and SIM polling) on in IDLE
+  keep_bt        keep Bluetooth on in IDLE
+  deep_usb_off   unbind USB3 around DEEP when no data cable is attached
   deep_test      stage DEEP through /sys/power/pm_test instead of real sleep
 
 No AT commands are issued here: radio changes go through unisoc-modem/data-sim
@@ -22,16 +25,21 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import subprocess
 import sys
 import time
 
-DEFAULTS = {'idle_min': 0, 'deep_min': 0, 'hold_awake_min': 5, 'inhibit': False, 'wake_on_client': False, 'deep_test': False}
+DEFAULTS = {'idle_min': 0, 'deep_min': 0, 'hold_awake_min': 5, 'inhibit': False,
+            'wake_on_client': False, 'keep_radio': False, 'keep_bt': False,
+            'deep_usb_off': False, 'deep_test': False}
 TICK = 5
 RETRY = 300
 RESTORE_RETRY = 15
 DEFAULTS_PATH = Path('/usr/share/e5-power/defaults.json')
+USB3_CORE = '25100000.dwc3'
+USB3_GLUE = '25100000.usb3'
 
 
 def boottime():
@@ -56,8 +64,10 @@ def load_defaults(defaults_path=DEFAULTS_PATH):
         raw = json.loads(defaults_path.read_text())
     except (OSError, ValueError):
         return cfg
-    if isinstance(raw, dict) and isinstance(raw.get('wake_on_client'), bool):
-        cfg['wake_on_client'] = raw['wake_on_client']
+    if isinstance(raw, dict):
+        for key in ('wake_on_client', 'keep_radio', 'keep_bt', 'deep_usb_off'):
+            if isinstance(raw.get(key), bool):
+                cfg[key] = raw[key]
     return cfg
 
 
@@ -76,7 +86,7 @@ def load_config(path, defaults_path=DEFAULTS_PATH):
         if type(value) is not int or not 0 <= value <= 1440:
             return cfg, '%s must be 0..1440 minutes' % key
         cfg[key] = value
-    for key in ('inhibit', 'wake_on_client', 'deep_test'):
+    for key in ('inhibit', 'wake_on_client', 'keep_radio', 'keep_bt', 'deep_usb_off', 'deep_test'):
         value = raw.get(key, cfg[key])
         if type(value) is not bool:
             return cfg, '%s must be a boolean' % key
@@ -220,40 +230,101 @@ class Ops:
                 names.append(fields[0])
         return names
 
-    def usb_runtime_pm(self):
-        """Let the UDC's core runtime-suspend when the board asks for it.
+    def charger_present(self):
+        """VBUS is attached: the charger manager wakes from suspend every 3 s,
+        so DEEP would only spin. Unreadable state counts as no charger."""
+        for name in ('usb/online', 'ac/online'):
+            try:
+                if (self.root / 'sys/class/power_supply' / name).read_text().strip() == '1':
+                    return True
+            except OSError:
+                pass
+        try:
+            status = (self.root / 'sys/class/power_supply/battery/status').read_text().strip()
+        except OSError:
+            return False
+        return status in ('Charging', 'Full')
 
-        The dwc3 core boots with power/control=on and keeps the controller
-        active even while the gadget is 'not attached' (measured 1.26e6 ms
-        active, 0 ms suspended). 'auto' lets it suspend between transfers; an
-        attached host keeps it active. Only the controller's own node is
-        written, never the usb3 glue that carries the 5G data path.
-        """
-        marker = self.root / 'etc/e5/usb-autosuspend'
-        try:
-            if marker.read_text().strip() != 'dwc3':
-                return None
-        except OSError:
+    def usb_bind(self, device, driver):
+        link = self.root / 'sys/bus/platform/devices' / device / 'driver'
+        if link.exists():
             return None
         try:
-            entries = list((self.root / 'sys/class/udc').iterdir())
-        except OSError:
-            return None
-        seen = set()
-        try:
-            for udc in entries:
-                control = udc / 'power/control'
-                if not control.is_file():
-                    continue
-                path = control.resolve()
-                if path in seen:
-                    continue
-                seen.add(path)
-                if path.read_text().strip() == 'on':
-                    path.write_text('auto\n')
+            (self.root / 'sys/bus/platform/drivers' / driver / 'bind').write_text(device + '\n')
         except OSError as error:
             return str(error)
         return None
+
+    def usb_power_off(self):
+        """Unbind USB3 for DEEP: the controller is kept runtime-active by
+        pm_runtime_forbid and was measured to cost ~10 mA while asleep. The
+        charger/extcon wakeup sources are independent of this controller.
+        """
+        if self.usb_peer() or self.usb_cable_data():
+            return None
+        drivers = self.root / 'sys/bus/platform/drivers'
+        for device, driver in ((USB3_CORE, 'dwc3'), (USB3_GLUE, 'dwc3-of-simple')):
+            try:
+                (drivers / driver / 'unbind').write_text(device + '\n')
+            except OSError as error:
+                if device == USB3_CORE:
+                    self.usb_bind(USB3_CORE, 'dwc3')
+                return str(error)
+        return None
+
+    def usb_power_on(self):
+        """Rebind USB3 and hand the gadget back to the controller."""
+        for device, driver in ((USB3_GLUE, 'dwc3-of-simple'), (USB3_CORE, 'dwc3')):
+            error = self.usb_bind(device, driver)
+            if error:
+                return error
+        udc = self.root / 'sys/class/udc' / USB3_CORE
+        deadline = time.monotonic() + 5
+        while not udc.is_dir():
+            if time.monotonic() >= deadline:
+                return 'USB3 controller did not return'
+            time.sleep(0.05)
+        gadget = self.root / 'sys/kernel/config/usb_gadget/linux/UDC'
+        if gadget.exists():
+            try:
+                # configfs keeps the old udc_name and refuses a new one until
+                # it is cleared, so release the stale binding first.
+                gadget.write_text('\n')
+                gadget.write_text(USB3_CORE + '\n')
+            except OSError as error:
+                return str(error)
+        deadline = time.monotonic() + 3
+        while not (self.root / 'sys/class/net/usb0').exists():
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.05)
+        self.usb_join_lan()
+        if self.usb_cable_data():
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline and not self.usb_peer():
+                time.sleep(0.1)
+        return None
+
+    def usb_join_lan(self):
+        """The re-created usb0 rejoins br-lan through its boot-time owner."""
+        script = self.root / 'etc/hotplug.d/iface/10-e5-usb0'
+        if not script.exists():
+            return
+        try:
+            self.run(['/usr/bin/env', 'INTERFACE=lan', 'ACTION=ifupdate', 'sh', str(script)], timeout=15)
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    def usb_cable_data(self):
+        """True when the attached cable may carry data; unknown counts as yes."""
+        try:
+            types = (self.root / 'sys/class/power_supply/battery/usb_type').read_text()
+        except OSError:
+            return True
+        match = re.search(r'\[([^\]]+)\]', types)
+        if match is None:
+            return True
+        return match.group(1) in ('SDP', 'CDP')
 
     def suspend(self, test):
         try:
@@ -292,6 +363,7 @@ class Machine:
         self.config_mtime = self.mtime()
         self.state = 'ONLINE'
         self.since = clock()
+        self.usb_unbound = False
         self.idle_deadline = None
         self.deep_deadline = None
         self.restore_deadline = None
@@ -351,9 +423,6 @@ class Machine:
                 self.restore_deadline = self.clock() + RESTORE_RETRY
             else:
                 self.ops.log('restored radio policy saved before sleep')
-        error = self.ops.usb_runtime_pm()
-        if error:
-            self.ops.log('USB runtime PM not applied: ' + error)
         self.hold_until = self.clock() + self.config['hold_awake_min'] * 60
 
     def network_client(self):
@@ -368,35 +437,42 @@ class Machine:
         return self.ops.brightness() > 0
 
     def enter_idle(self, now):
-        policy = self.ops.radio_policy()
-        if policy is None:
-            self.last_error = 'radio policy unreadable'
-            self.idle_deadline = now + RETRY
-            return
-        self.save_marker(policy)
-        self.radio_saved = policy
-        for slot, on in enumerate(policy):
-            if not on:
-                continue
-            error = self.ops.radio_set(slot, False)
-            if error:
-                self.last_error = 'radio off failed: %s' % error
-                if self.restore_radio():
-                    self.restore_deadline = now + RESTORE_RETRY
+        if not self.config['keep_radio']:
+            policy = self.ops.radio_policy()
+            if policy is None:
+                self.last_error = 'radio policy unreadable'
                 self.idle_deadline = now + RETRY
                 return
-        self.ops.service('t551m-sim-status', False)
-        self.ops.service('e5-bt', False)
+            self.save_marker(policy)
+            self.radio_saved = policy
+            for slot, on in enumerate(policy):
+                if not on:
+                    continue
+                error = self.ops.radio_set(slot, False)
+                if error:
+                    self.last_error = 'radio off failed: %s' % error
+                    if self.restore_radio():
+                        self.restore_deadline = now + RESTORE_RETRY
+                    self.idle_deadline = now + RETRY
+                    return
+            self.ops.service('t551m-sim-status', False)
+        if not self.config['keep_bt']:
+            self.ops.service('e5-bt', False)
         self.state = 'IDLE'
         self.since = now
         self.episode_start = now
         self.deep_deadline = None
         self.deep_blocked = None
-        self.ops.log('IDLE: radios/BT/SIM polling off, hotspot kept')
+        kept = [name for name, keep in (('cellular', self.config['keep_radio']),
+                                        ('Bluetooth', self.config['keep_bt'])) if keep]
+        self.ops.log('IDLE: %s, hotspot kept' %
+                     ('keeping ' + ' and '.join(kept) if kept else 'radios/BT/SIM polling off'))
 
     def enter_deep(self, now):
         locks = self.ops.wakelocks()
-        if self.ops.audio_running():
+        if self.ops.charger_present():
+            self.deep_blocked = 'charger connected'
+        elif self.ops.audio_running():
             self.deep_blocked = 'audio playing'
         elif 'unknown' in locks:
             self.deep_blocked = 'wakelock state unreadable'
@@ -416,8 +492,20 @@ class Machine:
         self.since = now
         self.publish(now)
         self.ops.log('DEEP: hotspot off, suspending%s' % (' (pm_test)' if self.config['deep_test'] else ''))
+        self.usb_unbound = (self.config['deep_usb_off'] and not self.ops.usb_peer()
+                            and not self.ops.usb_cable_data())
+        if self.usb_unbound:
+            usb_error = self.ops.usb_power_off()
+            if usb_error:
+                self.last_error = 'USB3 off failed: %s' % usb_error
+                self.ops.log(self.last_error)
         error = self.ops.suspend(self.config['deep_test'])
         # Resume lands here; a failed suspend lands here too.
+        if self.usb_unbound:
+            usb_error = self.ops.usb_power_on()
+            if usb_error:
+                self.last_error = 'USB3 on failed: %s' % usb_error
+                self.ops.log(self.last_error)
         self.ops.wifi_set(True)
         woke_at = self.clock()
         if error:
@@ -425,6 +513,9 @@ class Machine:
             self.ops.log(self.last_error)
         # 按需联网模式：无外部 Wi-Fi/USB 设备连接时，唤醒后保持在 IDLE 等待连接，不提前拉起基带
         if self.config['wake_on_client'] and not self.network_client():
+            if self.config['keep_radio']:
+                # cellular was never turned off; only the data path needs to return
+                self.ops.wan_resume()
             self.state = 'IDLE'
             self.since = woke_at
             self.episode_start = woke_at
@@ -481,7 +572,9 @@ class Machine:
         old = self.config
         self.config = config
         self.config_error = None
-        if self.state != 'ONLINE' and (config['idle_min'] == 0 or config['inhibit']):
+        if self.state != 'ONLINE' and (config['idle_min'] == 0 or config['inhibit']
+                                       or config['keep_radio'] != old['keep_radio']
+                                       or config['keep_bt'] != old['keep_bt']):
             self.wake('config', now)
             return
         if config['idle_min'] != old['idle_min']:
@@ -528,11 +621,12 @@ class Machine:
         if self.state == 'IDLE':
             # data-sim persists the off policy, so the expected IDLE readback
             # is all-off; anything on means the user re-enabled a SIM elsewhere
-            policy = self.ops.radio_policy()
-            if policy is not None and any(policy):
-                self.wake('radio policy changed', now)
-                self.publish(now)
-                return
+            if not self.config['keep_radio']:
+                policy = self.ops.radio_policy()
+                if policy is not None and any(policy):
+                    self.wake('radio policy changed', now)
+                    self.publish(now)
+                    return
             if self.config['wake_on_client']:
                 if self.network_client():
                     self.wake('activity', now)

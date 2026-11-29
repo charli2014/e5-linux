@@ -29,6 +29,11 @@ return function(ctx) {
 				if (type(b.wake_on_client) != 'bool') return fail({ ok: false, error: 'Invalid client-wake flag' }, 400);
 				changes.wake_on_client = b.wake_on_client;
 			}
+			for (let key in [ 'keep_radio', 'keep_bt', 'deep_usb_off' ]) {
+				if (b[key] == null) continue;
+				if (type(b[key]) != 'bool') return fail({ ok: false, error: 'Invalid standby flag' }, 400);
+				changes[key] = b[key];
+			}
 			let r = ctx.ubus('e5-power', 'apply', { changes, persist: true });
 			return r ?? fail(null);
 		},
