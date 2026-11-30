@@ -57,12 +57,64 @@ base 里的设备载荷；门槛通过后补建空目录 `base/e5/opt/e5/android
 
 ## 触发方式
 
-- 手动：Actions → "Build and publish Changxing 60 OpenWrt" → Run workflow。
-  可选 `kernel_ref`（默认登记提交）、`publish`（默认开）、`prerelease`（默认开）。
-- 打 tag：`git tag changxing60-v<日期> && git push origin changxing60-v<日期>`，
-  自动构建并发布，tag 即 Release 名。
+### Agent 自动触发（复用本机已有 Git 凭据）
 
-手动触发时 Release tag 取 zip 文件名（含私有版本号
+**main 推送不会自动构建。** 历史正式发布均由 Agent 调用 GitHub Actions 的
+`workflow_dispatch` 接口触发；用户不需要在网页点击。前置条件是本机 Git
+凭据管理器已经保存了有该仓库 Actions 写权限的凭据，且本次发布已获得用户
+明确授权。接口只在内存中取用现有凭据，不把令牌写入项目、环境文件、日志
+或临时文件，也不打印凭据内容。
+
+在仓库根目录执行：
+
+```sh
+slug=$(git remote get-url origin |
+       sed -E 's#(git@github.com:|https://github.com/)##; s#\.git$##')
+tok=$(printf 'protocol=https\nhost=github.com\n\n' |
+      git credential fill | sed -n 's/^password=//p')
+[ -n "$tok" ] || { echo 'No stored GitHub credential' >&2; exit 1; }
+
+status=$(curl -sS -o /dev/null -w '%{http_code}' -X POST \
+  -H "Authorization: Bearer $tok" \
+  -H 'Accept: application/vnd.github+json' \
+  "https://api.github.com/repos/$slug/actions/workflows/changxing60-release.yml/dispatches" \
+  -d '{"ref":"main","inputs":{"kernel_ref":"020b970e351eee3887e6caaf2d653926e7086e44","publish":true,"prerelease":false}}')
+unset tok
+printf 'HTTP %s\n' "$status"
+[ "$status" = 204 ]
+```
+
+- `204` 表示 GitHub 已接受触发请求；`401`/`403` 是凭据缺失或无权限，
+  其他错误按 HTTP 状态排查。不要把请求头或令牌内容贴到日志/工单。
+- 不要用 `set -x` 执行，不要 `echo "$tok"`，不要新建保存令牌的文件。
+  若本机没有可用凭据，改为让用户在 Actions 页面手动点 Run workflow；
+  不得把令牌发到聊天或提交进仓库。
+- `kernel_ref` 使用文档登记的供体提交；`publish=true` 表示构建校验后发布，
+  `prerelease=false` 表示正式版，`true` 表示预发布。
+- 触发后从公开接口找最新运行并核对 `head_sha`，确认它构建的是已推送的提交：
+
+```sh
+curl -s "https://api.github.com/repos/$slug/actions/workflows/changxing60-release.yml/runs?per_page=3"
+```
+
+ 返回 JSON 中的 `id`、`html_url`、`status`、`head_sha` 用于汇报和监控。
+公开仓库查询不需要令牌；运行期间按需轮询 `actions/runs/<id>`，不要高频循环。
+
+2026-11-30 的 Run #27 即用此方式触发，返回 `HTTP 204`，随后公开接口显示
+该运行 `in_progress` 且 `head_sha` 为当次提交 `ad7449b`。
+
+### 网页手动触发
+
+Actions → "Build and publish Changxing 60 OpenWrt" → Run workflow。
+可选 `kernel_ref`（默认登记提交）、`publish`（默认开）、`prerelease`（默认开）。
+
+### 标签触发
+
+`git tag changxing60-v<日期> && git push origin changxing60-v<日期>`，
+自动构建并发布，tag 即 Release 名。该规则只匹配 `changxing60-v*`，
+不会匹配日常的 `changxing60-openwrt-*` 自动发布标签。
+
+网页手动触发时 Release tag 取 zip 文件名（含私有版本号
 `r<时间>-g<提交>-s<指纹>`）；同一 tag 已发布会拒绝覆盖，需换新 tag。
 
 ## 产物与定位
