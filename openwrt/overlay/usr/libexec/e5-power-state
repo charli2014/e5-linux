@@ -37,6 +37,8 @@ DEFAULTS = {'idle_min': 0, 'deep_min': 0, 'hold_awake_min': 5, 'inhibit': False,
 TICK = 5
 RETRY = 300
 RESTORE_RETRY = 15
+QUICK_DEEP = 10
+MIN_DEEP_SLEEP = 120
 DEFAULTS_PATH = Path('/usr/share/e5-power/defaults.json')
 USB3_CORE = '25100000.dwc3'
 USB3_GLUE = '25100000.usb3'
@@ -503,6 +505,16 @@ class Machine:
         self.ops.log('IDLE: %s, hotspot kept' %
                      ('keeping ' + ' and '.join(kept) if kept else 'radios/BT/SIM polling off'))
 
+    def quick_deep_deadline(self, woke_at, error):
+        # A DEEP wake with no client or display is normally a background
+        # interrupt (gauge calibration, RTC); replaying deep_min would keep
+        # the device idle-awake for minutes for nothing.
+        slept = woke_at - self.since
+        if (error or self.config['deep_min'] == 0 or self.config['deep_test']
+                or slept < MIN_DEEP_SLEEP):
+            return None
+        return woke_at + QUICK_DEEP
+
     def enter_deep(self, now):
         locks = self.ops.wakelocks()
         if self.ops.charger_present():
@@ -551,11 +563,12 @@ class Machine:
             if self.config['keep_radio']:
                 # cellular was never turned off; only the data path needs to return
                 self.ops.wan_resume()
+            quick = self.quick_deep_deadline(woke_at, error)
             self.state = 'IDLE'
             self.since = woke_at
             self.episode_start = woke_at
             self.idle_deadline = None
-            self.deep_deadline = None
+            self.deep_deadline = quick
             self.deep_blocked = None
             self.ops.log('awake from DEEP into IDLE, waiting for client before restoring cellular')
             return

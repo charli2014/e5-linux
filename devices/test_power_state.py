@@ -37,6 +37,7 @@ class FakeOps:
         self.charger = False
         self.usb_off_error = None
         self.usb_on_error = None
+        self.on_suspend = None
         self.calls = []
 
     def radio_policy(self):
@@ -90,6 +91,8 @@ class FakeOps:
 
     def suspend(self, test):
         self.calls.append(('suspend', test))
+        if self.on_suspend:
+            self.on_suspend()
         return self.suspend_error
 
     def wan_resume(self):
@@ -212,6 +215,38 @@ class PowerTest(unittest.TestCase):
         self.assertIn(('wan',), self.ops.calls)
         self.assertEqual(self.machine.state, 'ONLINE')
         self.assertFalse(self.marker.exists())
+
+    def test_no_client_deep_wake_resuspends_quickly(self):
+        self.write_config(idle_min=1, deep_min=1, wake_on_client=True)
+        self.reach_idle()
+        self.ops.on_suspend = lambda: self.now.__setitem__(0, self.now[0] + 600)
+        self.advance(60)
+        self.advance(60)
+        self.assertEqual(self.machine.state, 'IDLE')
+        self.assertEqual(self.machine.deep_deadline, self.now[0] + 10)
+        self.assertNotIn(('radio', 0, True), self.ops.calls)
+        self.advance(15)
+        self.assertEqual([c for c in self.ops.calls if c == ('suspend', False)],
+                         [('suspend', False), ('suspend', False)])
+
+    def test_quick_resume_skipped_after_suspend_failure(self):
+        self.write_config(idle_min=1, deep_min=1, wake_on_client=True)
+        self.reach_idle()
+        self.ops.suspend_error = 'EBUSY'
+        self.ops.on_suspend = lambda: self.now.__setitem__(0, self.now[0] + 600)
+        self.advance(60)
+        self.advance(60)
+        self.assertEqual(self.machine.state, 'IDLE')
+        self.assertIsNone(self.machine.deep_deadline)
+
+    def test_quick_resume_skipped_after_short_sleep(self):
+        self.write_config(idle_min=1, deep_min=1, wake_on_client=True)
+        self.reach_idle()
+        self.ops.on_suspend = lambda: self.now.__setitem__(0, self.now[0] + 30)
+        self.advance(60)
+        self.advance(60)
+        self.assertEqual(self.machine.state, 'IDLE')
+        self.assertIsNone(self.machine.deep_deadline)
 
     def test_deep_unbinds_usb_around_suspend(self):
         self.write_config(idle_min=1, deep_min=1, deep_usb_off=True)
