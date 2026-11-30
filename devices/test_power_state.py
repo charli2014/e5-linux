@@ -31,6 +31,7 @@ class FakeOps:
         self.locks = []
         self.upgrade = False
         self.radio_error = None
+        self.wifi_down_error = None
         self.suspend_error = None
         self.usb_cable = False
         self.charger = False
@@ -53,7 +54,7 @@ class FakeOps:
 
     def wifi_set(self, on):
         self.calls.append(('wifi', on))
-        return None
+        return None if on else self.wifi_down_error
 
     def clients(self):
         return self.client_count
@@ -280,6 +281,18 @@ class PowerTest(unittest.TestCase):
         self.assertNotIn(('suspend', False), self.ops.calls)
         self.assertEqual(self.published()['deep_in'], 300)
 
+    def test_deep_blocked_by_wcn_shutdown_timeout(self):
+        self.write_config(idle_min=1, deep_min=1)
+        self.reach_idle()
+        self.ops.wifi_down_error = 'WCN SDIO shutdown timed out'
+        self.advance(60)
+        self.advance(60)
+        self.assertEqual(self.machine.state, 'IDLE')
+        self.assertEqual(self.machine.last_error,
+                         'hotspot off failed: WCN SDIO shutdown timed out')
+        self.assertNotIn(('suspend', False), self.ops.calls)
+        self.assertEqual(self.published()['deep_in'], 300)
+
     def test_deep_blocked_by_audio(self):
         self.write_config(idle_min=1, deep_min=1)
         self.reach_idle()
@@ -458,6 +471,68 @@ class PowerTest(unittest.TestCase):
         cfg, error = load_config(self.config)
         self.assertIsNone(error)
         self.assertEqual(cfg['deep_min'], 30)
+
+
+class WifiShutdownTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.ops = Ops(self.root)
+        self.device = self.root / 'sys/bus/sdio/devices/mmc2:0001'
+        self.device.mkdir(parents=True)
+        self.ops.wifi_sdio_devices = lambda: [self.device]
+
+    def _run(self, returncode=0, stderr=''):
+        def run(args, timeout=60, stdin=None):
+            return subprocess.CompletedProcess(args, returncode, '', stderr)
+        self.ops.run = run
+
+    def test_selects_only_the_sdiohal_driver(self):
+        other = self.root / 'sys/bus/sdio/devices/mmc1:0001'
+        other.mkdir()
+        real_resolve = Path.resolve
+        def resolve(path, *args, **kwargs):
+            if path == self.device / 'driver':
+                return Path('/sys/bus/sdio/drivers/sdiohal')
+            if path == other / 'driver':
+                return Path('/sys/bus/sdio/drivers/other')
+            return real_resolve(path, *args, **kwargs)
+        with mock.patch.object(Path, 'resolve', resolve):
+            self.assertEqual(self.ops.wifi_sdio_devices(), [self.device])
+
+    def test_waits_until_wcn_sdio_device_is_removed(self):
+        self._run()
+        def remove_device(_):
+            self.device.rmdir()
+        with mock.patch.object(NS['time'], 'sleep', side_effect=remove_device), \
+                mock.patch.object(NS['time'], 'monotonic', side_effect=[0, 0]):
+            self.assertIsNone(self.ops.wifi_set(False))
+        self.assertFalse(self.device.exists())
+
+    def test_timeout_prevents_suspend_when_wcn_sdio_remains(self):
+        self._run()
+        with mock.patch.object(NS['time'], 'monotonic', side_effect=[0, 16]):
+            self.assertEqual(self.ops.wifi_set(False), 'WCN SDIO shutdown timed out')
+        self.assertTrue(self.device.exists())
+
+    def test_unreadable_sdio_state_does_not_run_wifi(self):
+        self.ops.wifi_sdio_devices = lambda: None
+        self._run()
+        self.ops.run = mock.Mock()
+        self.assertEqual(self.ops.wifi_set(False), 'WCN SDIO state unreadable')
+        self.ops.run.assert_not_called()
+
+    def test_unreadable_device_during_wait_prevents_suspend(self):
+        self._run()
+        real_stat = Path.stat
+        def stat(path, *args, **kwargs):
+            if path == self.device:
+                raise PermissionError('unreadable')
+            return real_stat(path, *args, **kwargs)
+        with mock.patch.object(Path, 'stat', stat), \
+                mock.patch.object(NS['time'], 'monotonic', return_value=0):
+            self.assertEqual(self.ops.wifi_set(False), 'WCN SDIO state unreadable')
 
 
 class SuspendStagingTest(unittest.TestCase):

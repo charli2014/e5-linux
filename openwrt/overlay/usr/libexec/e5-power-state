@@ -148,12 +148,47 @@ class Ops:
         except (OSError, subprocess.SubprocessError) as error:
             return str(error)
 
+    def wifi_sdio_devices(self):
+        try:
+            devices = []
+            for path in (self.root / 'sys/bus/sdio/devices').iterdir():
+                if (path / 'driver').resolve().name == 'sdiohal':
+                    devices.append(path)
+            return devices
+        except (OSError, RuntimeError):
+            return None
+
     def wifi_set(self, on):
+        devices = None
+        if not on:
+            devices = self.wifi_sdio_devices()
+            if devices is None:
+                return 'WCN SDIO state unreadable'
         try:
             result = self.run([str(self.root / 'sbin/wifi'), 'up' if on else 'down'], timeout=90)
-            return None if result.returncode == 0 else (result.stderr or 'wifi failed')[-180:]
         except (OSError, subprocess.SubprocessError) as error:
             return str(error)
+        if result.returncode != 0:
+            return (result.stderr or 'wifi failed')[-180:]
+        if not on:
+            # wifi down can return before the WCN driver removes its SDIO card.
+            deadline = time.monotonic() + 15
+            while True:
+                remaining = []
+                for path in devices:
+                    try:
+                        path.stat()
+                    except (FileNotFoundError, NotADirectoryError):
+                        continue
+                    except OSError:
+                        return 'WCN SDIO state unreadable'
+                    remaining.append(path)
+                if not remaining:
+                    break
+                if time.monotonic() >= deadline:
+                    return 'WCN SDIO shutdown timed out'
+                time.sleep(0.1)
+        return None
 
     def clients(self):
         """Associated stations across all hostapd interfaces; None = unknown."""
