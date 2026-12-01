@@ -60,6 +60,60 @@ def optional_feed(work):
     return key, repositories
 
 
+PASSWALL_STATUS = 'usr/lib/lua/luci/controller/passwall.lua'
+PASSWALL_TPROXY_CHECK = 'CONFIG_(NFT_TPROXY|NF_TPROXY_IPV4|NF_TPROXY_IPV6)=y'
+PASSWALL_TPROXY_CONFIG = re.compile(
+    r'CONFIG_[^\n]{0,40}(?:NFT_TPROXY|NF_TPROXY_IPV4|NF_TPROXY_IPV6)[^\n]{0,10}=[ym]')
+PASSWALL_STATUS_BLOCK = re.compile(
+    r'if not has_tproxy then\s*'
+    r'local handle = io\.popen\("lsmod"\)\s*'
+    r'local mods = handle and handle:read\("\*a"\) or ""\s*'
+    r'if handle then handle:close\(\) end\s*'
+    r'has_tproxy = \(mods:find\("TPROXY"\) or mods:find\("nft_tproxy"\)\) and "1" or "0"\s*'
+    r'api\.set_cache_var\("HAS_TPROXY", has_tproxy\)\s*'
+    r'end'
+)
+
+
+def passwall_udp_status_state(root):
+    path = root / PASSWALL_STATUS
+    if not path.is_file():
+        raise ValueError('PassWall status controller is missing')
+    text = path.read_text()
+    if PASSWALL_TPROXY_CONFIG.search(text):
+        return 'patched' if 'if has_tproxy ~= "1" then' in text else 'upstream'
+    if PASSWALL_STATUS_BLOCK.search(text):
+        return 'stale'
+    if 'e["udp_status"]' in text and 'if has_tproxy == "1" then' not in text:
+        return 'upstream'
+    raise ValueError('PassWall status controller changed: review the UDP tproxy probe')
+
+
+def patch_passwall_udp_status(root):
+    # This kernel builds tproxy in, so lsmod alone reports it as unavailable.
+    state = passwall_udp_status_state(root)
+    if state != 'stale':
+        return state
+    path = root / PASSWALL_STATUS
+    text = path.read_text()
+    match = PASSWALL_STATUS_BLOCK.search(text)
+    assert match
+    replacement = (
+        'if has_tproxy ~= "1" then\n'
+        '\t\t\tlocal builtin = luci.sys.call("zcat /proc/config.gz 2>/dev/null | '
+        "grep -qE '^CONFIG_(NFT_TPROXY|NF_TPROXY_IPV4|NF_TPROXY_IPV6)=y'"
+        '") == 0\n'
+        '\t\t\tlocal handle = io.popen("lsmod")\n'
+        '\t\t\tlocal mods = handle and handle:read("*a") or ""\n'
+        '\t\t\tif handle then handle:close() end\n'
+        '\t\t\thas_tproxy = (builtin or mods:find("TPROXY") or mods:find("nft_tproxy")) and "1" or "0"\n'
+        '\t\t\tapi.set_cache_var("HAS_TPROXY", has_tproxy)\n'
+        '\t\tend'
+    )
+    path.write_text(text[:match.start()] + replacement + text[match.end():])
+    return 'patched'
+
+
 def run(*args, **kwargs):
     subprocess.run([str(x) for x in args], check=True, **kwargs)
 
@@ -171,6 +225,7 @@ def main():
         'ok=; for n in 1 2 3; do apk --root /target --no-scripts add openssl-util msmtp && '
         '{ ok=1; break; }; echo "apk download interrupted (attempt $n), retrying" >&2; sleep 3; done; '
         '[ -n "$ok" ]')
+    passwall_udp_status = None
     if a.profile == 'changxing60':
         key, repositories = optional_feed(a.work)
         run('docker', 'run', '--rm', '--platform', 'linux/arm64',
@@ -200,6 +255,8 @@ def main():
             'test ! -e /target/etc/apk/repositories.d/zz-e5-build.list && '
             'test ! -e /target/etc/apk/keys/e5-build.pem && '
             '! grep -q openwrt-passwall-build /target/etc/apk/repositories /target/etc/apk/repositories.d/* 2>/dev/null')
+        passwall_udp_status = patch_passwall_udp_status(root)
+        print('PassWall UDP status detection:', passwall_udp_status, flush=True)
     forward = {}
     for pkg in ('openssl-util', 'msmtp'):
         match = re.search(rf'^P:{pkg}$\n^V:(\S+)$', (root / 'lib/apk/db/installed').read_text(), re.M)
@@ -410,6 +467,10 @@ def audit(root, profile, release):
         assert re.search(r"^\s*option enabled '0'\s*$", defaults, re.M), 'passwall must default to disabled'
         for name in ('S99passwall', 'K15passwall'):
             assert os.readlink(root / 'etc/rc.d' / name) == '../init.d/passwall', name
+        udp_status = passwall_udp_status_state(root)
+        assert udp_status in ('patched', 'upstream'), 'PassWall UDP status patch missing'
+        if udp_status == 'patched':
+            assert PASSWALL_TPROXY_CONFIG.search((root / PASSWALL_STATUS).read_text()), 'PassWall UDP status patch lost'
         assert not (root / 'etc/apk/keys/e5-build.pem').exists()
         assert not (root / 'etc/apk/repositories.d/zz-e5-build.list').exists()
         for path in [root / 'etc/apk/repositories', *sorted((root / 'etc/apk/repositories.d').glob('*'))]:
