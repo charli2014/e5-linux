@@ -185,6 +185,9 @@ def main():
             'cp /tmp/optional-feed.list /target/etc/apk/repositories.d/zz-e5-build.list && '
             'apk_retry --root /target update >/dev/null && '
             'apk_retry --root /target --no-scripts add luci-app-passwall xray-core luci-i18n-passwall-zh-cn && '
+            # Drop the foreign conntrack-netlink module/autoload this kernel lacks and does not use.
+            'for d in /target/lib/modules/*; do [ "${d##*/}" = "' + release + '" ] || rm -rf "$d"; done && '
+            'rm -f /target/etc/modules.d/nf-conntrack-netlink && '
             'rm -f /target/etc/apk/repositories.d/zz-e5-build.list /target/etc/apk/keys/e5-build.pem && '
             'rm -f /target/etc/rc.d/*passwall && '
             'rm -rf /target/var/cache/apk && mkdir -p /target/var/cache/apk && '
@@ -399,6 +402,7 @@ def audit(root, profile, release):
             assert re.search(r'^P:' + re.escape(package) + r'$', packages, re.M), package
         assert not re.search(r'^P:dnsmasq$', packages, re.M), 'plain dnsmasq must be replaced'
         assert (root / 'usr/bin/xray').is_file() and (root / 'usr/bin/xray').stat().st_size, 'usr/bin/xray'
+        assert not (root / 'etc/modules.d/nf-conntrack-netlink').exists(), 'stock kmod autoload left'
         defaults = (root / 'usr/share/passwall/0_default_config').read_text()
         assert re.search(r"^\s*option enabled '0'\s*$", defaults, re.M), 'passwall must default to disabled'
         assert not (root / 'etc/apk/keys/e5-build.pem').exists()
