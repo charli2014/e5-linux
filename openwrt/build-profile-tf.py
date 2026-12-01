@@ -189,7 +189,10 @@ def main():
             'for d in /target/lib/modules/*; do [ "${d##*/}" = "' + release + '" ] || rm -rf "$d"; done && '
             'rm -f /target/etc/modules.d/nf-conntrack-netlink && '
             'rm -f /target/etc/apk/repositories.d/zz-e5-build.list /target/etc/apk/keys/e5-build.pem && '
-            'rm -f /target/etc/rc.d/*passwall && '
+            # Register the init script without enabling it: app.sh creates its
+            # /tmp tree at boot, which the URL test needs even while disabled.
+            'ln -sf ../init.d/passwall /target/etc/rc.d/S99passwall && '
+            'ln -sf ../init.d/passwall /target/etc/rc.d/K15passwall && '
             'rm -rf /target/var/cache/apk && mkdir -p /target/var/cache/apk && '
             'for p in luci-app-passwall xray-core luci-i18n-passwall-zh-cn chinadns-ng dns2socks; do '
             'grep -qx "P:$p" /target/lib/apk/db/installed || { echo "missing $p" >&2; exit 1; }; done && '
@@ -405,6 +408,8 @@ def audit(root, profile, release):
         assert not (root / 'etc/modules.d/nf-conntrack-netlink').exists(), 'stock kmod autoload left'
         defaults = (root / 'usr/share/passwall/0_default_config').read_text()
         assert re.search(r"^\s*option enabled '0'\s*$", defaults, re.M), 'passwall must default to disabled'
+        for name in ('S99passwall', 'K15passwall'):
+            assert os.readlink(root / 'etc/rc.d' / name) == '../init.d/passwall', name
         assert not (root / 'etc/apk/keys/e5-build.pem').exists()
         assert not (root / 'etc/apk/repositories.d/zz-e5-build.list').exists()
         for path in [root / 'etc/apk/repositories', *sorted((root / 'etc/apk/repositories.d').glob('*'))]:
