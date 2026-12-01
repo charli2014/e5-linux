@@ -18,10 +18,14 @@ import shutil
 import subprocess
 import tarfile
 import time
+import urllib.request
 import zipfile
 
 TOP = Path(__file__).resolve().parents[1]
 MODELS = {'e5': ['E5'], 't551m': ['T551M'], 'm8': ['VIPME M8'], 't512n': ['T512N'], 'yuanhang41s': ['ZTE 7546N'], 'k1': ['angelcare K1'], 'lym10k': ['LYM-10K'], 'changxing60': ['ZTE 7552N'], 'y60': ['CP23NV3']}
+OPTIONAL_FEED = 'https://master.dl.sourceforge.net/project/openwrt-passwall-build'
+OPTIONAL_FEED_BRANCH = '25.12'
+OPTIONAL_FEED_ARCH = 'aarch64_generic'
 
 
 def digest(path):
@@ -30,6 +34,30 @@ def digest(path):
         while chunk := stream.read(1024 * 1024):
             h.update(chunk)
     return h.hexdigest()
+
+
+def optional_feed(work):
+    """Key and repository list used only while this build container runs."""
+    key = work / 'optional-feed.pem'
+    request = urllib.request.Request(OPTIONAL_FEED + '/apk.pub',
+                                     headers={'User-Agent': 'curl/8.5.0'})
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(request, timeout=60) as response:
+                data = response.read()
+            if not data:
+                raise ValueError('empty package feed key')
+            key.write_bytes(data)
+            break
+        except Exception:
+            if attempt == 2:
+                raise
+            time.sleep(3)
+    repositories = work / 'optional-feed.list'
+    repositories.write_text('\n'.join(
+        f'{OPTIONAL_FEED}/releases/packages-{OPTIONAL_FEED_BRANCH}/{OPTIONAL_FEED_ARCH}/{name}/packages.adb'
+        for name in ('passwall_luci', 'passwall_packages')) + '\n')
+    return key, repositories
 
 
 def run(*args, **kwargs):
@@ -143,6 +171,29 @@ def main():
         'ok=; for n in 1 2 3; do apk --root /target --no-scripts add openssl-util msmtp && '
         '{ ok=1; break; }; echo "apk download interrupted (attempt $n), retrying" >&2; sleep 3; done; '
         '[ -n "$ok" ]')
+    if a.profile == 'changxing60':
+        key, repositories = optional_feed(a.work)
+        run('docker', 'run', '--rm', '--platform', 'linux/arm64',
+            '-v', f'{root}:/target', '-v', f'{key.resolve()}:/tmp/optional-feed.pem:ro',
+            '-v', f'{repositories.resolve()}:/tmp/optional-feed.list:ro',
+            '--entrypoint', '/bin/sh', a.apk_image, '-ec',
+            'apk_retry() { attempt=1; while ! apk "$@"; do '
+            '[ "$attempt" -lt 3 ] || return 1; attempt=$((attempt + 1)); '
+            'echo "Retrying apk download (attempt $attempt/3)" >&2; sleep 3; done; }; '
+            'mkdir -p /target/etc/apk/keys /target/etc/apk/repositories.d && '
+            'cp /tmp/optional-feed.pem /target/etc/apk/keys/e5-build.pem && '
+            'cp /tmp/optional-feed.list /target/etc/apk/repositories.d/zz-e5-build.list && '
+            'apk_retry --root /target update >/dev/null && '
+            'apk_retry --root /target --no-scripts add luci-app-passwall xray-core luci-i18n-passwall-zh-cn && '
+            'rm -f /target/etc/apk/repositories.d/zz-e5-build.list /target/etc/apk/keys/e5-build.pem && '
+            'rm -f /target/etc/rc.d/*passwall && '
+            'rm -rf /target/var/cache/apk && mkdir -p /target/var/cache/apk && '
+            'for p in luci-app-passwall xray-core luci-i18n-passwall-zh-cn chinadns-ng dns2socks; do '
+            'grep -qx "P:$p" /target/lib/apk/db/installed || { echo "missing $p" >&2; exit 1; }; done && '
+            'test -s /target/usr/bin/xray && '
+            'test ! -e /target/etc/apk/repositories.d/zz-e5-build.list && '
+            'test ! -e /target/etc/apk/keys/e5-build.pem && '
+            '! grep -q openwrt-passwall-build /target/etc/apk/repositories /target/etc/apk/repositories.d/* 2>/dev/null')
     forward = {}
     for pkg in ('openssl-util', 'msmtp'):
         match = re.search(rf'^P:{pkg}$\n^V:(\S+)$', (root / 'lib/apk/db/installed').read_text(), re.M)
@@ -328,8 +379,10 @@ def audit(root, profile, release):
     for name in ('etc/e5/install.conf', 'etc/e5/sd-root', 'etc/e5/contacts.json', 'etc/e5-sms',
                  'etc/unisoc-modem', 'etc/uhttpd.key', 'etc/uhttpd.crt', 'usr/bin/dockerd',
                  'usr/bin/docker', 'usr/bin/containerd', 'usr/bin/runc',
-                 'usr/bin/xray', 'usr/bin/sing-box', 'usr/sbin/openvpn', 'usr/bin/tailscaled'):
+                 'usr/bin/sing-box', 'usr/sbin/openvpn', 'usr/bin/tailscaled'):
         assert not (root / name).exists(), name
+    if profile != 'changxing60':
+        assert not (root / 'usr/bin/xray').exists(), 'usr/bin/xray'
     assert all(p.name in ('regulatory.db', 'regulatory.db.p7s', 'rtl_nic') for p in (root / 'lib/firmware').iterdir())
     assert (root / 'etc/shadow').read_text().startswith('root::')
     assert (root / 'etc/machine-id').read_text() == ''
@@ -340,6 +393,21 @@ def audit(root, profile, release):
     for package in ('rpcd-mod-ucode', 'ucode-mod-fs', 'ucode-mod-ubus',
                     'ucode-mod-uci', 'ucode-mod-uloop', 'ucode-mod-rtnl', 'ucode-mod-nl80211'):
         assert re.search(r'^P:' + re.escape(package) + r'$', packages, re.M), package
+    if profile == 'changxing60':
+        for package in ('luci-app-passwall', 'chinadns-ng', 'dns2socks', 'xray-core',
+                        'luci-i18n-passwall-zh-cn', 'dnsmasq-full'):
+            assert re.search(r'^P:' + re.escape(package) + r'$', packages, re.M), package
+        assert not re.search(r'^P:dnsmasq$', packages, re.M), 'plain dnsmasq must be replaced'
+        assert (root / 'usr/bin/xray').is_file() and (root / 'usr/bin/xray').stat().st_size, 'usr/bin/xray'
+        defaults = (root / 'usr/share/passwall/0_default_config').read_text()
+        assert re.search(r"^\s*option enabled '0'\s*$", defaults, re.M), 'passwall must default to disabled'
+        assert not (root / 'etc/apk/keys/e5-build.pem').exists()
+        assert not (root / 'etc/apk/repositories.d/zz-e5-build.list').exists()
+        for path in [root / 'etc/apk/repositories', *sorted((root / 'etc/apk/repositories.d').glob('*'))]:
+            if path.is_file():
+                assert 'openwrt-passwall-build' not in path.read_text(errors='ignore'), path
+        cache = root / 'var/cache/apk'
+        assert not cache.exists() or not any(cache.iterdir()), 'package cache left in image'
     for name in ('sbin/block', 'lib/libblkid-tiny.so', 'etc/init.d/fstab',
                  'lib/netifd/hostapd-unisoc.sh', 'usr/share/ucode/wifi/unisoc-sae.uc',
                  'etc/e5/wifi-sae.build-id',
