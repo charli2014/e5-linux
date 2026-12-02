@@ -20,6 +20,10 @@ No AT commands are issued here: radio changes go through unisoc-modem/data-sim
 (the SFUN policy owner), services through their init scripts, the hotspot
 through /sbin/wifi. The pre-sleep radio policy is saved so a reboot while
 asleep cannot leave the radios off.
+
+PassWall is left alone unless the user has turned on its own enabled switch:
+then it is stopped on entering IDLE and restarted only when a client wakes
+the device. Turning the switch off disables this gating entirely.
 """
 import fcntl
 import json
@@ -149,6 +153,23 @@ class Ops:
             return None if result.returncode == 0 else (result.stderr or 'service failed')[-180:]
         except (OSError, subprocess.SubprocessError) as error:
             return str(error)
+
+    def passwall_available(self):
+        return (self.root / 'etc/init.d/passwall').exists()
+
+    def passwall_mtime(self):
+        try:
+            return (self.root / 'etc/config/passwall').stat().st_mtime_ns
+        except OSError:
+            return None
+
+    def passwall_enabled(self):
+        """The user's own switch. Missing config or any error counts as off."""
+        try:
+            result = self.run(['uci', '-q', 'get', 'passwall.@global[0].enabled'], timeout=5)
+        except (OSError, subprocess.SubprocessError):
+            return False
+        return result.returncode == 0 and result.stdout.strip() == '1'
 
     def wifi_sdio_devices(self):
         try:
@@ -410,6 +431,10 @@ class Machine:
         self.radio_saved = None
         self.last_error = None
         self.deep_blocked = None
+        self.active_client = False
+        self.passwall_running = False
+        self.passwall_retry = 0
+        self.passwall_checked = None
 
     def mtime(self):
         try:
@@ -469,9 +494,45 @@ class Machine:
         return self.ops.usb_peer()
 
     def activity(self):
-        if self.network_client():
+        self.active_client = self.network_client()
+        if self.active_client:
             return True
         return self.ops.brightness() > 0
+
+    def passwall_gated(self):
+        """The user's switch, cached until /etc/config/passwall changes."""
+        if not self.ops.passwall_available():
+            return False
+        stamp = self.ops.passwall_mtime()
+        if self.passwall_checked is None or self.passwall_checked[0] != stamp:
+            self.passwall_checked = (stamp, self.ops.passwall_enabled())
+        return self.passwall_checked[1]
+
+    def passwall_stop(self):
+        if not self.passwall_gated():
+            self.passwall_running = False
+            return
+        error = self.ops.service('passwall', False)
+        self.passwall_running = False
+        if error:
+            self.ops.log('passwall stop failed: %s' % error)
+
+    def passwall_start(self, now, client=None):
+        if self.passwall_running or now < self.passwall_retry:
+            return
+        if not self.passwall_gated():
+            return
+        if client is None:
+            client = self.network_client()
+        if not client:
+            return
+        error = self.ops.service('passwall', True)
+        if error:
+            self.passwall_retry = now + RETRY
+            self.ops.log('passwall start failed: %s' % error)
+        else:
+            self.passwall_running = True
+            self.ops.log('passwall started: client connected')
 
     def enter_idle(self, now):
         if not self.config['keep_radio']:
@@ -495,6 +556,7 @@ class Machine:
             self.ops.service('t551m-sim-status', False)
         if not self.config['keep_bt']:
             self.ops.service('e5-bt', False)
+        self.passwall_stop()
         self.state = 'IDLE'
         self.since = now
         self.episode_start = now
@@ -582,6 +644,7 @@ class Machine:
         self.idle_deadline = None
         self.deep_deadline = None
         self.multiplier = 1
+        self.passwall_start(woke_at)
         if errors:
             self.last_error = '; '.join(errors)
             self.restore_deadline = woke_at + RESTORE_RETRY
@@ -606,6 +669,8 @@ class Machine:
         if errors:
             self.last_error = '; '.join(errors)
             self.restore_deadline = now + RESTORE_RETRY
+        if reason != 'service stop':
+            self.passwall_start(now)
         self.ops.log('awake (%s), hold %d min' % (reason, self.config['hold_awake_min']))
 
     def reload(self, now):
@@ -692,6 +757,7 @@ class Machine:
         elif active:
             if now >= self.hold_until:
                 self.idle_deadline = None
+            self.passwall_start(now, self.active_client)
             self.publish(now)
             return
         if self.state == 'ONLINE':

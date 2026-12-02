@@ -38,6 +38,10 @@ class FakeOps:
         self.usb_off_error = None
         self.usb_on_error = None
         self.on_suspend = None
+        self.passwall_installed = False
+        self.passwall_user_enabled = False
+        self.passwall_stamp = None
+        self.service_errors = {}
         self.calls = []
 
     def radio_policy(self):
@@ -51,7 +55,16 @@ class FakeOps:
 
     def service(self, name, on):
         self.calls.append(('service', name, on))
-        return None
+        return self.service_errors.get((name, on))
+
+    def passwall_available(self):
+        return self.passwall_installed
+
+    def passwall_mtime(self):
+        return self.passwall_stamp
+
+    def passwall_enabled(self):
+        return self.passwall_user_enabled
 
     def wifi_set(self, on):
         self.calls.append(('wifi', on))
@@ -944,6 +957,119 @@ class WakeOnClientTest(unittest.TestCase):
         self.assertIn(('radio', 0, True), self.ops.calls)
         self.assertIn(('wan',), self.ops.calls)
         self.assertFalse(self.marker.exists())
+
+
+class PasswallGateTest(unittest.TestCase):
+    """IDLE stops PassWall, a client wake starts it, the user switch wins."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.config = self.root / 'e5-power.json'
+        self.state_file = self.root / 'run/e5-power.json'
+        self.marker = self.root / 'etc/e5/power-radio-restore.json'
+        self.now = [1000.0]
+        self.ops = FakeOps()
+        self.ops.passwall_installed = True
+        self.ops.passwall_stamp = 1
+        self.config.write_text(json.dumps({
+            'idle_min': 1, 'deep_min': 1, 'hold_awake_min': 5,
+            'inhibit': False, 'wake_on_client': True
+        }))
+
+    def make_machine(self):
+        m = Machine(self.ops, self.config, self.state_file, self.marker,
+                    clock=lambda: self.now[0], defaults_path=None)
+        m.boot()
+        return m
+
+    def tick(self, m, seconds):
+        self.now[0] += seconds
+        m.tick(self.now[0])
+
+    def passwall_calls(self):
+        return [c for c in self.ops.calls if c[0] == 'service' and c[1] == 'passwall']
+
+    def reach_idle(self, m):
+        self.tick(m, 301)
+        self.tick(m, 60)
+        self.assertEqual(m.state, 'IDLE')
+
+    def test_disabled_switch_leaves_passwall_alone(self):
+        m = self.make_machine()
+        self.reach_idle(m)
+        self.ops.client_count = 1
+        self.tick(m, 5)
+        self.assertEqual(m.state, 'ONLINE')
+        self.assertEqual(self.passwall_calls(), [])
+
+    def test_enabled_switch_stops_in_idle_and_starts_for_client(self):
+        self.ops.passwall_user_enabled = True
+        m = self.make_machine()
+        self.reach_idle(m)
+        self.assertEqual(self.passwall_calls(), [('service', 'passwall', False)])
+        self.ops.calls.clear()
+        self.ops.client_count = 1
+        self.tick(m, 5)
+        self.assertEqual(m.state, 'ONLINE')
+        self.assertIn(('service', 'passwall', True), self.ops.calls)
+
+    def test_wake_without_client_does_not_start(self):
+        self.ops.passwall_user_enabled = True
+        m = self.make_machine()
+        self.reach_idle(m)
+        self.ops.calls.clear()
+        m.wake('config', self.now[0])
+        self.assertNotIn(('service', 'passwall', True), self.ops.calls)
+
+    def test_client_connecting_while_online_starts_gate(self):
+        self.ops.passwall_user_enabled = True
+        m = self.make_machine()
+        self.ops.bright = 120  # 亮屏维持 ONLINE，但还没有客户端
+        self.tick(m, 301)
+        self.tick(m, 5)
+        self.assertEqual(m.state, 'ONLINE')
+        self.assertEqual(self.passwall_calls(), [])
+        self.ops.client_count = 1
+        self.tick(m, 5)
+        self.assertIn(('service', 'passwall', True), self.ops.calls)
+
+    def test_turning_switch_on_later_activates_gate(self):
+        m = self.make_machine()
+        self.ops.bright = 120
+        self.ops.client_count = 1
+        self.tick(m, 301)
+        self.assertEqual(self.passwall_calls(), [])
+        self.ops.passwall_user_enabled = True
+        self.ops.passwall_stamp = 2
+        self.tick(m, 5)
+        self.assertIn(('service', 'passwall', True), self.ops.calls)
+
+    def test_service_stop_does_not_restart_passwall(self):
+        self.ops.passwall_user_enabled = True
+        m = self.make_machine()
+        self.reach_idle(m)
+        self.ops.calls.clear()
+        self.ops.client_count = 1
+        m.wake('service stop', self.now[0])
+        self.assertNotIn(('service', 'passwall', True), self.ops.calls)
+
+    def test_start_failure_waits_before_retrying(self):
+        self.ops.passwall_user_enabled = True
+        self.ops.service_errors[('passwall', True)] = 'boom'
+        m = self.make_machine()
+        self.reach_idle(m)
+        self.ops.calls.clear()
+        self.ops.client_count = 1
+        self.tick(m, 5)
+        starts = [c for c in self.ops.calls if c == ('service', 'passwall', True)]
+        self.assertEqual(len(starts), 1)
+        self.tick(m, 5)
+        self.assertEqual(len([c for c in self.ops.calls if c == ('service', 'passwall', True)]), 1)
+        self.ops.service_errors.clear()
+        self.tick(m, 300)
+        self.assertEqual(len([c for c in self.ops.calls if c == ('service', 'passwall', True)]), 2)
 
 
 if __name__ == '__main__':
