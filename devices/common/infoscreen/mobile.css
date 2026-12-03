@@ -151,6 +151,9 @@ body[data-accent=violet] #mobile-lockscreen { background:radial-gradient(ellipse
 .lock-online.offline i { background:#dba65d; }
 .lock-online.empty i { background:#5d7076; }
 .lock-temp { color:#9fb8bf; font-size:11px; letter-spacing:.03em; margin-top:6px; font-variant-numeric:tabular-nums; }
+.lock-missed { display:flex; align-items:center; justify-content:center; gap:6px; color:#f0c088; font-size:11px; margin-top:7px; font-variant-numeric:tabular-nums; }
+.lock-missed i { width:6px; height:6px; background:#dba65d; border-radius:50%; box-shadow:0 0 5px #dba65d80; flex:none; }
+.lock-missed span { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .lock-usage { display:flex; border-top:1px solid #ffffff16; border-bottom:1px solid #ffffff16; padding:16px 0; gap:12px; }
 .lock-usage>div { flex:1; min-width:0; }
 .lock-usage>div+div { border-left:1px solid #ffffff16; padding-left:16px; }
@@ -327,6 +330,8 @@ body[data-theme=light] .lock-usage span,body[data-theme=light] .lock-usage stron
 body[data-theme=light] #lock-rates small,body[data-theme=light] #lock-swipe { color:var(--dim); }
 body[data-theme=light] #lock-rates strong,body[data-theme=light] #lock-rates>div>span { color:var(--accent); }
 body[data-theme=light] #lock-rates { border-top-color:#57769524; }
+body[data-theme=light] .lock-missed { color:#8a5a14; }
+body[data-theme=light] .lock-missed i { background:#a86c16; box-shadow:none; }
 body[data-theme=light] #lock-swipe i { background:#50647a80; }
 
 /* Setting rows retain their original click target and readable text at 140%. */
