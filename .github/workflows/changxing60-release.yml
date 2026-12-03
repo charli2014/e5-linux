@@ -135,6 +135,7 @@ jobs:
           bash -n openwrt/build-rootfs.sh openwrt/device-install-image.sh openwrt/device-install-part.sh \
             openwrt/device-stage-part-update.sh boot/part-update.sh
           python3 devices/test_power_state.py
+          python3 openwrt/tests/power-audio-replay.py
           python3 devices/test_staging.py
           python3 devices/changxing60/test_screen_defaults.py
           python3 devices/changxing60/test_suspend_patches.py

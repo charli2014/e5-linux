@@ -33,6 +33,7 @@ class FakeOps:
         self.radio_error = None
         self.wifi_down_error = None
         self.suspend_error = None
+        self.replay_error = None
         self.usb_cable = False
         self.charger = False
         self.usb_off_error = None
@@ -110,6 +111,10 @@ class FakeOps:
 
     def wan_resume(self):
         self.calls.append(('wan',))
+
+    def audio_replay(self):
+        self.calls.append(('audio_replay',))
+        return self.replay_error
 
     def log(self, message):
         pass
@@ -222,6 +227,9 @@ class PowerTest(unittest.TestCase):
         self.advance(60)  # enter DEEP, fake suspend returns immediately
         self.assertIn(('wifi', False), self.ops.calls)
         self.assertIn(('suspend', False), self.ops.calls)
+        self.assertIn(('audio_replay',), self.ops.calls)
+        names = [c[0] for c in self.ops.calls]
+        self.assertLess(names.index('suspend'), names.index('audio_replay'))
         self.assertIn(('wifi', True), self.ops.calls)
         self.assertIn(('radio', 0, True), self.ops.calls)
         self.assertIn(('service', 't551m-sim-status', True), self.ops.calls)
@@ -380,8 +388,18 @@ class PowerTest(unittest.TestCase):
         self.advance(60)
         self.assertEqual(self.machine.state, 'ONLINE')
         self.assertIn('suspend failed', self.machine.last_error)
+        self.assertNotIn(('audio_replay',), self.ops.calls)
         self.assertIn(('wifi', True), self.ops.calls)
         self.assertIn(('radio', 1, True), self.ops.calls)
+
+    def test_audio_replay_failure_is_logged_without_blocking_resume(self):
+        self.write_config(idle_min=1, deep_min=1)
+        self.reach_idle()
+        self.ops.replay_error = 'no sprdphone card'
+        self.advance(60)
+        self.advance(60)
+        self.assertEqual(self.machine.state, 'ONLINE')
+        self.assertIn('audio replay failed', self.machine.last_error)
 
     def test_upgrade_lock_wakes(self):
         self.reach_idle()
