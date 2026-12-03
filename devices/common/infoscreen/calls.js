@@ -6,6 +6,51 @@ window.T551MCalls = (() => {
     const guarded=new WeakSet();
     const listeners=new Set();
     let latest=null, stream=null, streaming=false, pollTimer=null, polling=false, stopped=false;
+    // Incoming calls that end before anyone answers. The modem reports a
+    // distinct StateReason for a local decline, but snapshots discard ended
+    // calls, so the phone frame marks its own decline here instead.
+    const MISSED_MAX=10, REJECT_TTL=120000;
+    let candidates=new Map(), missed=[];
+    const rejected=new Map();
+    try {
+        const saved=JSON.parse(sessionStorage.getItem('e5.missed.calls')||'[]');
+        if(Array.isArray(saved))
+            missed=saved.filter(e=>e&&e.id!=null&&Number.isFinite(e.at)).slice(0,MISSED_MAX);
+    } catch(_) {}
+    function announceMissed() {
+        try { sessionStorage.setItem('e5.missed.calls', JSON.stringify(missed)); } catch(_) {}
+        try { window.dispatchEvent(new CustomEvent('e5-missed-calls',{detail:{missed:missed.slice()}})); } catch(_) {}
+    }
+    function noteRejected(id) {
+        if(id!=null) rejected.set(String(id),Date.now());
+    }
+    function clearMissed() {
+        if(!missed.length)return;
+        missed=[];announceMissed();
+    }
+    function track(calls,incoming,now) {
+        for(const c of incoming) {
+            const id=String(c.id);
+            if(!candidates.has(id))
+                candidates.set(id,{id,number:c.number||'',sim:c.sim||'',at:now});
+        }
+        let changed=false;
+        for(const [id,item] of candidates) {
+            const call=calls.find(c=>String(c.id)===id);
+            if(call&&(call.state==='active'||call.state==='held')) {
+                candidates.delete(id);rejected.delete(id);
+            } else if(!call) {
+                if(!rejected.has(id)) {
+                    missed=[item,...missed.filter(e=>e.id!==id)].slice(0,MISSED_MAX);
+                    changed=true;
+                }
+                candidates.delete(id);rejected.delete(id);
+            }
+        }
+        for(const [id,at] of rejected)
+            if(now-at>REJECT_TTL)rejected.delete(id);
+        if(changed)announceMissed();
+    }
     const active=()=>showing;
     function attach(frame) {
         const doc=frame.contentDocument;
@@ -24,6 +69,7 @@ window.T551MCalls = (() => {
         const incoming=calls.filter(c=>c.state==='ringing-in'||c.state==='waiting');
         const fresh=incoming.some(c=>!ringing.has(String(c.id)));
         ringing=new Set(incoming.map(c=>String(c.id)));
+        track(calls,incoming,Date.now());
         if(incoming.length && (fresh || (!showing && !blank))) {
             if(blank && data.wake===false)return;
             if(blank)setBlank(false);
@@ -104,5 +150,6 @@ window.T551MCalls = (() => {
     }
     window.addEventListener('pagehide',()=>{stopped=true;stream?.close();clearTimeout(pollTimer);listeners.clear();});
     window.addEventListener('pageshow',event=>{if(event.persisted){stopped=false;booted=false;boot();}});
-    return {active,update,attach,boot,subscribe,screenWake,forwardKey};
+    return {active,update,attach,boot,subscribe,screenWake,forwardKey,
+        missed:()=>missed.slice(),clearMissed,noteRejected};
 })();

@@ -192,7 +192,11 @@ async function read(){
 async function perform(action,body){
  if(pending)return;
  if(action==='call'&&(Date.now()<dialAfter||awaitingId))return;
- if(action==='hangup')tones=[];
+ if(action==='hangup'){
+  const c=body?.id!=null?calls.find(x=>x.id===body.id):current();
+  if(window.parent!==window&&incoming(c))window.parent.T551MCalls?.noteRejected?.(c.id);
+  tones=[];
+ }
  pending=action;showFeedback(null);render();
  try{
   const r=await request('/'+action,body);

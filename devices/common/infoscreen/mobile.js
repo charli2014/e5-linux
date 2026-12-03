@@ -245,7 +245,7 @@ window.T551M = (() => {
 <div id="mobile-toolbar"><button id="mobile-back" aria-label="主页">${svg('home')}</button><h1 id="mobile-title">概览</h1><div id="mobile-loading" class="screen-loading" role="status" aria-label="读取中…" hidden><i aria-hidden="true"></i></div><button id="mobile-lock" aria-label="锁屏">${svg('lock')}</button><button id="mobile-more" aria-label="全部页面">${svg('menu')}</button></div>
 <nav id="mobile-nav" aria-label="主导航"></nav>
 <aside id="mobile-menu" hidden><div class="mobile-sheet-head"><h2 id="mobile-menu-title">全部页面</h2><button id="mobile-menu-close" aria-label="关闭">${svg('close')}</button></div><div class="mobile-grid">${titles.map((_, i) => `<button data-page="${i}">${svg(pageIcons[i])}<span data-page-label="${i}">${label(i)}</span></button>`).join('')}</div></aside>
-<section id="mobile-lockscreen" role="region" aria-label="锁屏"><div class="lock-top"><span id="lock-symbol">${svg('lock')}</span><div id="lock-date">—</div><div id="lock-time">--:--</div><div class="lock-online"><i></i><span id="lock-network">随身网络</span></div><div class="lock-online" id="lock-clients-row"><i></i><span id="lock-clients">—</span></div></div>
+<section id="mobile-lockscreen" role="region" aria-label="锁屏"><div class="lock-top"><span id="lock-symbol">${svg('lock')}</span><div id="lock-date">—</div><div id="lock-time">--:--</div><div class="lock-online"><i></i><span id="lock-network">随身网络</span></div><div class="lock-online" id="lock-clients-row"><i></i><span id="lock-clients">—</span></div><div id="lock-temp" class="lock-temp" hidden></div></div>
 <div id="lock-summary"><div class="lock-usage"><div id="lock-day"><span id="lock-day-label">今日已用</span><strong id="lock-day-value">—</strong></div><div id="lock-month"><span id="lock-month-label">本月已用</span><strong id="lock-month-value">—</strong></div></div>
 <div id="lock-rates"><div><span>↓ <span id="lock-rx-label">下载</span></span><strong id="lock-rx">—</strong></div><div><span>↑ <span id="lock-tx-label">上传</span></span><strong id="lock-tx">—</strong></div></div>
 </div><div id="lock-swipe">${svg('up')}<span id="lock-hint">从下方向上滑动解锁</span><i></i></div></section>`);
@@ -266,6 +266,10 @@ window.T551M = (() => {
         rates.insertAdjacentHTML('afterbegin', '<div class="hero-label"><span id="hero-uptime-label">本次运行时长</span><span id="hero-uptime">—</span></div>');
         rates.insertAdjacentHTML('afterend', `<div id="home-usb" class="card home-usb" role="status" hidden><span class="home-usb-icon">${svg('usb')}</span><div><strong id="home-usb-title"></strong><small id="home-usb-detail"></small></div></div>`);
         rates.insertAdjacentHTML('afterend', '<div id="home-boot" class="card home-boot" hidden><strong id="home-boot-title"></strong><p id="home-boot-note"></p><button id="home-boot-default" class="btn wide" type="button"></button></div>');
+        rates.insertAdjacentHTML('afterend', '<div id="home-missed" class="card home-missed" role="status" hidden><div><strong id="home-missed-title"></strong><small id="home-missed-detail"></small></div><button id="home-missed-dismiss" class="btn small" type="button"></button></div>');
+        el('home-missed-dismiss').onclick = () => { window.T551MCalls?.clearMissed?.(); paintMissed(); resetIdle(); };
+        window.addEventListener('e5-missed-calls', event => paintMissed(event.detail?.missed));
+        paintMissed();
         let confirmUntil = 0;
         el('home-boot-default').onclick = async () => {
             if (screenLocked || dark || bootBusy || last?.boot?.can_set_default !== true) return;
@@ -300,6 +304,21 @@ window.T551M = (() => {
         setText('lock-time', `${pad(d.h)}:${pad(d.mi)}`);
         // localParts derives the device timezone, independent of the viewer.
         setText('lock-date', words(`${d.mo}月${d.d}日`, `${pad(d.mo)} / ${pad(d.d)}`));
+    }
+    function paintMissed(list) {
+        const card = el('home-missed');
+        if (!card) return;
+        const items = Array.isArray(list) ? list : (window.T551MCalls?.missed?.() || []);
+        card.hidden = !items.length;
+        if (!items.length) return;
+        const latest = items[0], at = localParts(latest.at);
+        const pad = value => String(value).padStart(2, '0');
+        setText('home-missed-title', items.length === 1
+            ? words('未接来电', 'Missed call')
+            : words(`未接来电 ${items.length} 个`, `${items.length} missed calls`));
+        setText('home-missed-detail', [latest.number || words('未知号码', 'Unknown number'),
+            latest.sim || '', `${pad(at.h)}:${pad(at.mi)}`].filter(Boolean).join(' · '));
+        setText('home-missed-dismiss', words('知道了', 'Dismiss'));
     }
     function amount(bytes, rate=false) {
         if (bytes == null || !Number.isFinite(+bytes)) return '—';
@@ -463,6 +482,12 @@ window.T551M = (() => {
         const nw = clients.filter(c => c.via == 'wifi').length, nu = clients.filter(c => c.via == 'usb').length;
         setText('lock-clients', clients.length ? words(`在线设备 ${clients.length}台`, `${clients.length} clients`) + (nw ? ` · Wi-Fi ${nw}` : '') + (nu ? ` · USB ${nu}` : '') : words('无在线设备', 'No clients'));
         el('lock-clients-row').classList.toggle('empty', !clients.length);
+        const temps = data.system?.temperatures || {};
+        const temp = temps.soc != null && Number.isFinite(+temps.soc) ? +temps.soc
+            : temps.cpu != null && Number.isFinite(+temps.cpu) ? +temps.cpu : null;
+        el('lock-temp').hidden = temp == null;
+        if (temp != null) setText('lock-temp', `${words('芯片', 'SoC')} ${Math.round(temp)}°C`);
+        paintMissed();
         if (screenLocked) usage();
         if (first) {
             // Page restart must restore a physically responsive panel too.
