@@ -19,12 +19,24 @@ return function(ctx) {
 		return match(s, /^[0-9]+$/) ? s : null;
 	}
 	function sim() { let card = trim(readfile('/sys/module/sipc_wwan/parameters/card') ?? '0') == '1' ? 1 : 0; return { card, name: `SIM${card + 1}` }; }
-	function list() {
+	// Shared by list() and by action()'s ended-call check so the two can never
+	// disagree about which objects ModemManager still considers live.
+	function call_paths() {
 		let r = run('mmcli -J -m any --timeout=3 --voice-list-calls');
-		if (r.rc) return { calls: [], error: r.out || 'Cannot read modem calls' };
-		let j;
-		try { j = json(r.out); } catch(e) { return { calls: [], error: 'Invalid ModemManager call list' }; }
-		let paths = j?.['modem.voice.call'] ?? j?.['modem.voice.calls'] ?? j?.modem?.voice?.call ?? j?.modem?.voice?.calls ?? [];
+		if (r.rc) return null;
+		try {
+			let j = json(r.out);
+			return j?.['modem.voice.call'] ?? j?.['modem.voice.calls'] ?? j?.modem?.voice?.call ?? j?.modem?.voice?.calls ?? [];
+		} catch(e) { return null; }
+	}
+	function listed(paths, id) {
+		for (let path in paths)
+			if (path == PATH + id || call_id(path) == id) return true;
+		return false;
+	}
+	function list() {
+		let paths = call_paths();
+		if (paths == null) return { calls: [], error: 'Cannot read modem calls' };
 		let calls = [];
 		for (let path in paths) {
 			let id = call_id(path);
@@ -65,7 +77,16 @@ return function(ctx) {
 		if (id == null) return { ok: false, stage: 'validate', error: 'Invalid call ID' };
 		if (op != 'accept' && op != 'hangup')
 			return { ok: false, stage: 'validate', error: 'Invalid call action' };
-		return result(run(`mmcli --timeout=15 -o ${q(PATH + id)} --${op}`), op, id);
+		let r = run(`mmcli --timeout=15 -o ${q(PATH + id)} --${op}`);
+		if (!r.rc) return { ok: true, id };
+		// The far end can hang up before this command reaches ModemManager; the
+		// object is then already terminated/removed and mmcli answers "Invalid
+		// index". Re-read the live list once: if the call is gone the requested
+		// end state is exactly what the caller asked for, so this is success,
+		// not a failure to retry.
+		let paths = call_paths();
+		if (paths != null && !listed(paths, id)) return { ok: true, id };
+		return result(r, op, id);
 	}
 	function dtmf(id, tone) {
 		id = call_id(id);
