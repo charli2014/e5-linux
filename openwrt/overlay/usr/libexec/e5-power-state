@@ -154,6 +154,21 @@ class Ops:
         except (OSError, subprocess.SubprocessError) as error:
             return str(error)
 
+    def audio_replay(self):
+        # System suspend drops the DSP's profile blobs/selects while the core
+        # keeps answering commands; call audio then runs silent both ways
+        # until e5-audio-dsp re-applies them. Only a real sleep needs it, and
+        # the helper itself no-ops when this boot never started the DSP.
+        tool = self.root / 'opt/e5/e5-audio-dsp'
+        if not tool.exists():
+            return None
+        try:
+            result = self.run([str(tool), 'replay'], timeout=90)
+        except (OSError, subprocess.SubprocessError) as error:
+            return str(error)
+        return None if result.returncode == 0 else \
+            (result.stderr or result.stdout or 'audio replay failed')[-180:]
+
     def passwall_available(self):
         return (self.root / 'etc/init.d/passwall').exists()
 
@@ -620,6 +635,11 @@ class Machine:
         if error:
             self.last_error = 'suspend failed: %s' % error
             self.ops.log(self.last_error)
+        else:
+            audio_error = self.ops.audio_replay()
+            if audio_error:
+                self.last_error = 'audio replay failed: %s' % audio_error
+                self.ops.log(self.last_error)
         # 按需联网模式：无外部 Wi-Fi/USB 设备连接时，唤醒后保持在 IDLE 等待连接，不提前拉起基带
         if self.config['wake_on_client'] and not self.network_client():
             if self.config['keep_radio']:

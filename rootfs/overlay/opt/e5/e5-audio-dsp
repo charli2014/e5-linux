@@ -8,6 +8,7 @@
 #   e5-audio-dsp start     load, write the AGDSP image, start the DSP, routes+profiles
 #   e5-audio-dsp routes    apply the card's UCM speaker route (see set_routes)
 #   e5-audio-dsp profiles [MODE]  load the DSP parameter blobs and select a mode
+#   e5-audio-dsp replay    re-apply routes+profiles after a sleep (no DSP reset)
 #   e5-audio-dsp stop      stop the DSP (the modules stay loaded)
 #
 # Why the DSP at all: docs/FINDINGS.md section 24 measured that the AP-side data
@@ -402,6 +403,23 @@ start)
 stop)
     [ -d "$BOOT" ] || { echo "no $BOOT"; exit 0; }
     echo 1 > "$BOOT/stop" 2>/dev/null && echo "DSP stopped"
+    ;;
+
+replay)
+    # System suspend leaves the core answering commands but drops the profile
+    # blobs and selects the VBC path needs: call audio then connects with
+    # silence both ways until they are written again.  This only re-applies
+    # what "start" applied -- it never boots, stops or replaces the image.
+    [ -f /run/e5-audio-dsp.started ] || { echo "the DSP was not started in this boot"; exit 0; }
+    grep -q sprdphone /proc/asound/cards 2>/dev/null ||
+        { echo "no sprdphone card" >&2; exit 1; }
+    set_routes >/dev/null || true
+    # Opening a PCM is what brings the domain up; the writes below need it.
+    dsp_wakes || true
+    # An explicit empty MODE keeps the idle selects (0 / 0x404B0000) that
+    # "start" applies without an argument; the positional $1 is "replay".
+    do_profiles ""
+    set_routes
     ;;
 
 status)
