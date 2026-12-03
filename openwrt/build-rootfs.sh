@@ -318,7 +318,7 @@ apk add --allow-untrusted /in/apk/bluez-libs-*.apk /in/apk/bluez-daemon-*.apk /i
 apk add --allow-untrusted /in/wifi-sae/*.apk >/dev/null
 apk add --allow-untrusted /in/iwinfo-ap-scan/*.apk >/dev/null
 # The cipher capability helper needs the section omitted by reduced iw builds.
-apk add iwinfo iw-full ip-full bash mount-utils luci-proto-modemmanager \
+apk add dnsmasq-full iwinfo iw-full ip-full bash mount-utils luci-proto-modemmanager \
     dbus-utils alsa-utils curl openssl-util msmtp r8152-firmware ttyd luci-app-ttyd luci-i18n-ttyd-tr >/dev/null
 # Bluetooth audio: PulseAudio built with BlueZ (the -avahi variant carries
 # the bluetooth modules), run by /etc/init.d/e5-pulseaudio, not by its own
@@ -398,6 +398,7 @@ printf "127.0.0.1\tlocalhost\n\n::1\tlocalhost ip6-localhost ip6-loopback\nff02:
 printf "E5\n" > $R/etc/hostname
 
 cp -a /in/overlay/. $R/
+[ -s $R/lib/preinit/31_unisoc_fast_boot ] || { echo "Missing fast-boot preinit policy" >&2; exit 1; }
 chmod 0755 $R/etc/uci-defaults/95-disable-ap-uapsd
 chmod 0755 $R/etc/init.d/e5-power $R/usr/libexec/e5-power-state
 if [ "$CONTAINERS" = 1 ]; then
@@ -507,6 +508,7 @@ chmod 0755 $R/usr/libexec/unisoc-modem/disable-stock-upgrade
 ucode $R/usr/libexec/unisoc-modem/disable-stock-upgrade $R
 python3 /in/feature-source/tools/stage-flow-offload.py --root $R
 python3 /in/feature-source/tools/stage-ra-renew.py --root $R
+python3 /in/feature-source/tools/stage-ntp.py --root $R
 python3 /in/feature-source/installer/stage-ota.py --root $R
 python3 /in/feature-source/tools/release-ui-policy.py --root $R
 python3 /in/euicc-source/openwrt/stage-lpac.py --root $R --artifacts /in/lpac
